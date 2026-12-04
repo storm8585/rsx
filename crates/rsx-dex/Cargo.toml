@@ -1,0 +1,7 @@
+[package]
+name = "rsx-dex"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rsx-core = { path = "../rsx-core" }

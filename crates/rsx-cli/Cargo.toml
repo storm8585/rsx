@@ -1,0 +1,17 @@
+[package]
+name = "rsx-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rsx"
+path = "src/main.rs"
+
+[dependencies]
+rsx-core = { path = "../rsx-core" }
+rsx-dex = { path = "../rsx-dex" }
+rsx-elf = { path = "../rsx-elf" }
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true

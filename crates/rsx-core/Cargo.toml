@@ -1,0 +1,12 @@
+[package]
+name = "rsx-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+smallvec.workspace = true
+bitflags.workspace = true
+rayon.workspace = true
+serde.workspace = true
