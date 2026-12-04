@@ -37,7 +37,7 @@ cargo run -p rsx-cli -- path/to/libnative.so
 
 ## Status
 
-Early active development:
+Testing / Alpha:
 - [x] Workspace layout, core IR, pass manager, and `CodeWriter`
 - [x] DEX header, ULEB128, string/type ID parsing
 - [x] ELF32/ELF64 `.so` section, symbol, and JNI export extraction
