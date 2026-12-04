@@ -1,3 +1,3 @@
 pub mod writer;
 
-pub use writer::CodeWriter;
+pub use writer::SourceWriter;

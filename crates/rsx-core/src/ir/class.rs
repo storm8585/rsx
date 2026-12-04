@@ -1,7 +1,7 @@
-use crate::ir::access::AccessFlags;
-use crate::ir::field::FieldNode;
-use crate::ir::method::MethodNode;
-use crate::ir::types::ArgType;
+use crate::ir::access::Modifiers;
+use crate::ir::field::FieldDef;
+use crate::ir::method::MethodDef;
+use crate::ir::types::ValueType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClassId(pub u32);
@@ -12,39 +12,38 @@ pub enum ClassKind {
     Interface,
     Enum,
     Annotation,
-    Record,
 }
 
 #[derive(Debug)]
-pub struct ClassNode {
+pub struct ClassDef {
     pub id: ClassId,
     pub full_name: String,
     pub short_name: String,
     pub package: String,
     pub source_file: Option<String>,
-    pub access: AccessFlags,
+    pub modifiers: Modifiers,
     pub kind: ClassKind,
     pub super_class: Option<String>,
     pub interfaces: Vec<String>,
-    pub type_parameters: Vec<ArgType>,
-    pub methods: Vec<MethodNode>,
-    pub fields: Vec<FieldNode>,
-    pub inner_classes: Vec<ClassNode>,
-    pub outer_class: Option<ClassId>,
+    pub type_params: Vec<ValueType>,
+    pub methods: Vec<MethodDef>,
+    pub fields: Vec<FieldDef>,
+    pub nested: Vec<ClassDef>,
+    pub enclosing: Option<ClassId>,
 }
 
-impl ClassNode {
-    pub fn new(id: ClassId, full_name: String, access: AccessFlags) -> Self {
+impl ClassDef {
+    pub fn new(id: ClassId, full_name: String, modifiers: Modifiers) -> Self {
         let (package, short_name) = match full_name.rsplit_once('.') {
             Some((pkg, name)) => (pkg.to_string(), name.to_string()),
             None => (String::new(), full_name.clone()),
         };
 
-        let kind = if access.is_interface() {
+        let kind = if modifiers.is_interface() {
             ClassKind::Interface
-        } else if access.is_enum() {
+        } else if modifiers.is_enum() {
             ClassKind::Enum
-        } else if access.is_annotation() {
+        } else if modifiers.is_annotation() {
             ClassKind::Annotation
         } else {
             ClassKind::Class
@@ -56,27 +55,19 @@ impl ClassNode {
             short_name,
             package,
             source_file: None,
-            access,
+            modifiers,
             kind,
             super_class: None,
             interfaces: Vec::new(),
-            type_parameters: Vec::new(),
+            type_params: Vec::new(),
             methods: Vec::new(),
             fields: Vec::new(),
-            inner_classes: Vec::new(),
-            outer_class: None,
+            nested: Vec::new(),
+            enclosing: None,
         }
     }
 
-    pub fn method_count(&self) -> usize {
-        self.methods.len()
-    }
-
-    pub fn field_count(&self) -> usize {
-        self.fields.len()
-    }
-
-    pub fn find_method(&self, name: &str) -> Option<&MethodNode> {
+    pub fn method(&self, name: &str) -> Option<&MethodDef> {
         self.methods.iter().find(|m| m.name == name)
     }
 }

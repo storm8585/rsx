@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum PrimitiveType {
-    Boolean,
+pub enum Primitive {
+    Bool,
     Byte,
     Char,
     Short,
@@ -14,10 +14,10 @@ pub enum PrimitiveType {
     Void,
 }
 
-impl PrimitiveType {
-    pub fn descriptor(&self) -> &'static str {
+impl Primitive {
+    pub fn descriptor(self) -> &'static str {
         match self {
-            Self::Boolean => "Z",
+            Self::Bool => "Z",
             Self::Byte => "B",
             Self::Char => "C",
             Self::Short => "S",
@@ -29,9 +29,9 @@ impl PrimitiveType {
         }
     }
 
-    pub fn java_name(&self) -> &'static str {
+    pub fn keyword(self) -> &'static str {
         match self {
-            Self::Boolean => "boolean",
+            Self::Bool => "boolean",
             Self::Byte => "byte",
             Self::Char => "char",
             Self::Short => "short",
@@ -43,62 +43,62 @@ impl PrimitiveType {
         }
     }
 
-    pub fn is_wide(&self) -> bool {
+    pub fn is_wide(self) -> bool {
         matches!(self, Self::Long | Self::Double)
     }
 }
 
-impl fmt::Display for PrimitiveType {
+impl fmt::Display for Primitive {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.java_name())
+        f.write_str(self.keyword())
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum UnknownType {
+pub enum InferredType {
     Any,
     Narrow,
     Wide,
-    ObjectOrArray,
-    OneOf(Vec<PrimitiveType>),
+    Reference,
+    OneOf(Vec<Primitive>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ArgType {
-    Primitive(PrimitiveType),
+pub enum ValueType {
+    Primitive(Primitive),
     Object(String),
-    Array(Box<ArgType>),
+    Array(Box<ValueType>),
     Generic {
         base: String,
-        params: Vec<ArgType>,
+        params: Vec<ValueType>,
     },
-    TypeVariable {
+    TypeVar {
         name: String,
-        upper_bound: Option<Box<ArgType>>,
+        upper_bound: Option<Box<ValueType>>,
     },
     Wildcard {
-        upper: Option<Box<ArgType>>,
-        lower: Option<Box<ArgType>>,
+        upper: Option<Box<ValueType>>,
+        lower: Option<Box<ValueType>>,
     },
-    Unknown(UnknownType),
+    Unresolved(InferredType),
 }
 
-impl ArgType {
-    pub const INT: Self = Self::Primitive(PrimitiveType::Int);
-    pub const BOOLEAN: Self = Self::Primitive(PrimitiveType::Boolean);
-    pub const BYTE: Self = Self::Primitive(PrimitiveType::Byte);
-    pub const SHORT: Self = Self::Primitive(PrimitiveType::Short);
-    pub const CHAR: Self = Self::Primitive(PrimitiveType::Char);
-    pub const FLOAT: Self = Self::Primitive(PrimitiveType::Float);
-    pub const LONG: Self = Self::Primitive(PrimitiveType::Long);
-    pub const DOUBLE: Self = Self::Primitive(PrimitiveType::Double);
-    pub const VOID: Self = Self::Primitive(PrimitiveType::Void);
+impl ValueType {
+    pub const INT: Self = Self::Primitive(Primitive::Int);
+    pub const BOOL: Self = Self::Primitive(Primitive::Bool);
+    pub const BYTE: Self = Self::Primitive(Primitive::Byte);
+    pub const SHORT: Self = Self::Primitive(Primitive::Short);
+    pub const CHAR: Self = Self::Primitive(Primitive::Char);
+    pub const FLOAT: Self = Self::Primitive(Primitive::Float);
+    pub const LONG: Self = Self::Primitive(Primitive::Long);
+    pub const DOUBLE: Self = Self::Primitive(Primitive::Double);
+    pub const VOID: Self = Self::Primitive(Primitive::Void);
 
     pub fn object(name: impl Into<String>) -> Self {
         Self::Object(name.into())
     }
 
-    pub fn array(elem: ArgType) -> Self {
+    pub fn array(elem: ValueType) -> Self {
         Self::Array(Box::new(elem))
     }
 
@@ -115,22 +115,19 @@ impl ArgType {
     }
 
     pub fn is_wide(&self) -> bool {
-        matches!(
-            self,
-            Self::Primitive(PrimitiveType::Long | PrimitiveType::Double)
-        )
+        matches!(self, Self::Primitive(Primitive::Long | Primitive::Double))
     }
 
-    pub fn is_unknown(&self) -> bool {
-        matches!(self, Self::Unknown(_))
+    pub fn is_unresolved(&self) -> bool {
+        matches!(self, Self::Unresolved(_))
     }
 
-    pub fn register_size(&self) -> u8 {
+    pub fn reg_width(&self) -> u8 {
         if self.is_wide() { 2 } else { 1 }
     }
 }
 
-impl fmt::Display for ArgType {
+impl fmt::Display for ValueType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Primitive(p) => write!(f, "{p}"),
@@ -150,7 +147,7 @@ impl fmt::Display for ArgType {
                 }
                 write!(f, ">")
             }
-            Self::TypeVariable { name, .. } => write!(f, "{name}"),
+            Self::TypeVar { name, .. } => write!(f, "{name}"),
             Self::Wildcard { upper, lower } => {
                 write!(f, "?")?;
                 if let Some(u) = upper {
@@ -161,7 +158,7 @@ impl fmt::Display for ArgType {
                 }
                 Ok(())
             }
-            Self::Unknown(u) => write!(f, "?{u:?}"),
+            Self::Unresolved(u) => write!(f, "?{u:?}"),
         }
     }
 }
@@ -172,35 +169,35 @@ mod tests {
 
     #[test]
     fn primitive_display() {
-        assert_eq!(ArgType::INT.to_string(), "int");
-        assert_eq!(ArgType::VOID.to_string(), "void");
+        assert_eq!(ValueType::INT.to_string(), "int");
+        assert_eq!(ValueType::VOID.to_string(), "void");
     }
 
     #[test]
     fn array_display() {
-        let arr = ArgType::array(ArgType::INT);
+        let arr = ValueType::array(ValueType::INT);
         assert_eq!(arr.to_string(), "int[]");
     }
 
     #[test]
     fn object_display() {
-        let s = ArgType::object("java.lang.String");
+        let s = ValueType::object("java.lang.String");
         assert_eq!(s.to_string(), "String");
     }
 
     #[test]
     fn generic_display() {
-        let list_str = ArgType::Generic {
+        let list_str = ValueType::Generic {
             base: "java.util.List".into(),
-            params: vec![ArgType::object("java.lang.String")],
+            params: vec![ValueType::object("java.lang.String")],
         };
         assert_eq!(list_str.to_string(), "List<String>");
     }
 
     #[test]
     fn wide_types() {
-        assert!(ArgType::LONG.is_wide());
-        assert!(ArgType::DOUBLE.is_wide());
-        assert!(!ArgType::INT.is_wide());
+        assert!(ValueType::LONG.is_wide());
+        assert!(ValueType::DOUBLE.is_wide());
+        assert!(!ValueType::INT.is_wide());
     }
 }

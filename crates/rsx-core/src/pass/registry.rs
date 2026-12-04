@@ -1,5 +1,5 @@
-use super::PassManager;
+use super::Pipeline;
 
-pub fn default_pipeline() -> PassManager {
-    PassManager::new()
+pub fn default_pipeline() -> Pipeline {
+    Pipeline::new()
 }

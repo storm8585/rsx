@@ -1,45 +1,35 @@
-use crate::ir::insn::InsnNode;
+use crate::ir::insn::Instruction;
 use smallvec::SmallVec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlockId(pub u32);
 
 #[derive(Debug, Clone, Default)]
-pub struct DominatorInfo {
+pub struct DomInfo {
     pub idom: Option<BlockId>,
-    pub dominates: Vec<BlockId>,
+    pub children: Vec<BlockId>,
     pub frontier: Vec<BlockId>,
 }
 
 #[derive(Debug, Clone)]
-pub struct BlockNode {
+pub struct BasicBlock {
     pub id: BlockId,
-    pub position: u32,
     pub start_offset: u32,
-    pub instructions: Vec<InsnNode>,
-    pub predecessors: SmallVec<[BlockId; 4]>,
-    pub successors: SmallVec<[BlockId; 2]>,
-    pub dominator_info: DominatorInfo,
+    pub insns: Vec<Instruction>,
+    pub preds: SmallVec<[BlockId; 4]>,
+    pub succs: SmallVec<[BlockId; 2]>,
+    pub dom: DomInfo,
 }
 
-impl BlockNode {
-    pub fn new(id: BlockId, offset: u32) -> Self {
+impl BasicBlock {
+    pub fn new(id: BlockId, start_offset: u32) -> Self {
         Self {
             id,
-            position: id.0,
-            start_offset: offset,
-            instructions: Vec::new(),
-            predecessors: SmallVec::new(),
-            successors: SmallVec::new(),
-            dominator_info: DominatorInfo::default(),
+            start_offset,
+            insns: Vec::new(),
+            preds: SmallVec::new(),
+            succs: SmallVec::new(),
+            dom: DomInfo::default(),
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.instructions.is_empty()
-    }
-
-    pub fn insn_count(&self) -> usize {
-        self.instructions.len()
     }
 }

@@ -1,4 +1,4 @@
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use rsx_dex::DexFile;
 use rsx_elf::parse_elf;
 use std::fs;
@@ -15,28 +15,8 @@ struct Cli {
     #[arg(required = true)]
     input: Vec<PathBuf>,
 
-    #[arg(short, long, default_value = "rsx-output")]
-    output: PathBuf,
-
-    #[arg(short, long, default_value = "auto")]
-    mode: DecompileMode,
-
-    #[arg(short = 'j', long, default_value = "0")]
-    threads: usize,
-
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
-
-    #[arg(long)]
-    list_classes: bool,
-}
-
-#[derive(Debug, Clone, ValueEnum)]
-enum DecompileMode {
-    Auto,
-    Restructure,
-    Simple,
-    Fallback,
 }
 
 fn main() -> anyhow::Result<()> {

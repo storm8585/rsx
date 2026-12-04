@@ -3,7 +3,7 @@ use std::fmt;
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub struct AccessFlags: u32 {
+    pub struct Modifiers: u32 {
         const PUBLIC                = 0x0001;
         const PRIVATE               = 0x0002;
         const PROTECTED             = 0x0004;
@@ -27,13 +27,13 @@ bitflags! {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccessContext {
+pub enum MemberScope {
     Class,
     Field,
     Method,
 }
 
-impl AccessFlags {
+impl Modifiers {
     pub fn is_public(self) -> bool {
         self.contains(Self::PUBLIC)
     }
@@ -75,7 +75,7 @@ impl AccessFlags {
         !self.is_public() && !self.is_private() && !self.is_protected()
     }
 
-    pub fn to_java_keywords(self, ctx: AccessContext) -> String {
+    pub fn format_java(self, scope: MemberScope) -> String {
         let mut parts = Vec::new();
         if self.is_public() {
             parts.push("public");
@@ -92,16 +92,16 @@ impl AccessFlags {
         if self.is_final() {
             parts.push("final");
         }
-        if self.is_abstract() && ctx != AccessContext::Class {
+        if self.is_abstract() && !self.is_interface() {
             parts.push("abstract");
         }
-        if self.contains(Self::SYNCHRONIZED) && ctx == AccessContext::Method {
+        if self.contains(Self::SYNCHRONIZED) && scope == MemberScope::Method {
             parts.push("synchronized");
         }
-        if self.contains(Self::VOLATILE) && ctx == AccessContext::Field {
+        if self.contains(Self::VOLATILE) && scope == MemberScope::Field {
             parts.push("volatile");
         }
-        if self.contains(Self::TRANSIENT) && ctx == AccessContext::Field {
+        if self.contains(Self::TRANSIENT) && scope == MemberScope::Field {
             parts.push("transient");
         }
         if self.is_native() {
@@ -114,8 +114,25 @@ impl AccessFlags {
     }
 }
 
-impl fmt::Display for AccessFlags {
+impl fmt::Display for Modifiers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_java_keywords(AccessContext::Class))
+        f.write_str(&self.format_java(MemberScope::Class))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abstract_class_keeps_abstract_keyword() {
+        let m = Modifiers::PUBLIC | Modifiers::ABSTRACT;
+        assert_eq!(m.format_java(MemberScope::Class), "public abstract");
+    }
+
+    #[test]
+    fn interface_omits_abstract_keyword() {
+        let m = Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT;
+        assert_eq!(m.format_java(MemberScope::Class), "public");
     }
 }

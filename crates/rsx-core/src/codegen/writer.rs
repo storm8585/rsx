@@ -1,11 +1,11 @@
-pub struct CodeWriter {
+pub struct SourceWriter {
     buf: String,
     indent_level: u32,
     indent_str: String,
     newline_pending: bool,
 }
 
-impl CodeWriter {
+impl SourceWriter {
     pub fn new() -> Self {
         Self {
             buf: String::with_capacity(4096),
@@ -77,7 +77,7 @@ impl CodeWriter {
     }
 }
 
-impl Default for CodeWriter {
+impl Default for SourceWriter {
     fn default() -> Self {
         Self::new()
     }
@@ -89,7 +89,7 @@ mod tests {
 
     #[test]
     fn basic_class() {
-        let mut w = CodeWriter::new();
+        let mut w = SourceWriter::new();
         w.writeln("package com.example;");
         w.blank_line();
         w.write("public class Hello");

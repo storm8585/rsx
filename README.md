@@ -6,8 +6,8 @@ Unified Dalvik/Java and native ELF (`.so`) decompiler and static analyzer writte
 
 ## Workspace Layout
 
-- `crates/rsx-core` — Unified IR (`ClassNode`, `MethodNode`, `BlockNode`, `InsnNode`, `NativeLib`), type system, pass pipeline, and code writer.
-- `crates/rsx-dex` — Zero-copy DEX header, ULEB128, string table, and type table parser.
+- `crates/rsx-core` — Unified IR (`Program`, `ClassDef`, `MethodDef`, `BasicBlock`, `Instruction`, `NativeLib`), type system (`ValueType`, `Primitive`), pass `Pipeline`, and `SourceWriter`.
+- `crates/rsx-dex` — Zero-copy DEX header, ULEB128, MUTF-8 string table, and type table parser.
 - `crates/rsx-elf` — ELF32/ELF64 parser for `.so` libraries (ARM, AArch64, x86, x86_64, RISC-V64) with `.dynsym`/`.symtab` and JNI export detection.
 - `crates/rsx-apk` — APK/AAB container and Android resource handling.
 - `crates/rsx-cli` — Command-line interface (`rsx`).
@@ -29,17 +29,17 @@ cargo run -p rsx-cli -- path/to/libnative.so
 
 ## Architecture
 
-1. **Frontends (`rsx-dex`, `rsx-elf`, `rsx-apk`)**: Parse DEX bytecode, native ELF shared objects, and APK containers into `RootIr`.
-2. **Pass Pipeline (`rsx-core::pass`)**: Trait-based transformation passes (`DecompilePass`) executed across root, class, and method levels.
+1. **Frontends (`rsx-dex`, `rsx-elf`, `rsx-apk`)**: Parse DEX bytecode, native ELF shared objects, and APK containers into `Program`.
+2. **Pass Pipeline (`rsx-core::pass`)**: Trait-based transformation passes (`Pass`) executed across program, class, and method scopes.
 3. **Analysis & Recovery**: CFG construction, dominator trees, SSA form, constraint-based type inference, and region structuring.
 4. **Cross-Layer JNI Resolution**: Maps `native` Java methods in DEX directly to exported symbols in `.so` libraries.
-5. **Codegen (`rsx-core::codegen`)**: Structured Java/pseudo-C output via `CodeWriter`.
+5. **Codegen (`rsx-core::codegen`)**: Structured Java/pseudo-C output via `SourceWriter`.
 
 ## Status
 
 Testing / Alpha:
-- [x] Workspace layout, core IR, pass manager, and `CodeWriter`
-- [x] DEX header, ULEB128, string/type ID parsing
+- [x] Workspace layout, core IR, pass pipeline, and `SourceWriter`
+- [x] DEX header, ULEB128, MUTF-8 string/type ID parsing
 - [x] ELF32/ELF64 `.so` section, symbol, and JNI export extraction
 - [ ] Dalvik instruction decoding & basic block splitting
 - [ ] CFG, dominator tree, and SSA transform

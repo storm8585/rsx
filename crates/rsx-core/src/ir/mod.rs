@@ -8,14 +8,12 @@ pub mod native;
 pub mod root;
 pub mod types;
 
-pub use access::{AccessContext, AccessFlags};
-pub use block::{BlockId, BlockNode};
-pub use class::{ClassId, ClassKind, ClassNode};
-pub use field::{FieldId, FieldInitValue, FieldNode};
-pub use insn::{
-    ArithOp, CompareOp, InsnArg, InsnExtra, InsnNode, InsnType, InvokeType, RegisterRef,
-};
-pub use method::{MethodId, MethodNode, ProcessState};
+pub use access::{MemberScope, Modifiers};
+pub use block::{BasicBlock, BlockId};
+pub use class::{ClassDef, ClassId, ClassKind};
+pub use field::{ConstValue, FieldDef, FieldId};
+pub use insn::{BinaryOp, CallKind, Cond, Instruction, Op, OpPayload, Operand, Reg};
+pub use method::{AnalysisState, MethodDef, MethodId};
 pub use native::{NativeArch, NativeLib, NativeSection, NativeSymbol};
-pub use root::RootIr;
-pub use types::{ArgType, PrimitiveType, UnknownType};
+pub use root::Program;
+pub use types::{InferredType, Primitive, ValueType};

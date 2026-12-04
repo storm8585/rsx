@@ -8,7 +8,7 @@ const ELFDATA2LSB: u8 = 1;
 
 const SHT_SYMTAB: u32 = 2;
 const SHT_DYNSYM: u32 = 11;
-
+const SHN_LORESERVE: u16 = 0xff00;
 const STT_FUNC: u8 = 2;
 
 pub fn parse_elf(name: impl Into<String>, data: &[u8]) -> Result<NativeLib> {
@@ -24,13 +24,164 @@ pub fn parse_elf(name: impl Into<String>, data: &[u8]) -> Result<NativeLib> {
         });
     }
 
-    match data[4] {
-        ELFCLASS64 => parse_elf64(name.into(), data),
-        ELFCLASS32 => parse_elf32(name.into(), data),
-        class => Err(RsxError::InvalidElf {
-            reason: format!("unsupported ELF class: {class}"),
-        }),
+    let is_64bit = match data[4] {
+        ELFCLASS64 => true,
+        ELFCLASS32 => false,
+        class => {
+            return Err(RsxError::InvalidElf {
+                reason: format!("unsupported ELF class: {class}"),
+            });
+        }
+    };
+
+    let min_header = if is_64bit { 64 } else { 52 };
+    if data.len() < min_header {
+        return Err(RsxError::InvalidElf {
+            reason: "truncated ELF header".into(),
+        });
     }
+
+    let arch = map_machine(read_u16(data, 18)?);
+    let (entry_point, shoff, shentsize, shnum, shstrndx) = if is_64bit {
+        (
+            read_u64(data, 24)?,
+            read_u64(data, 40)? as usize,
+            read_u16(data, 58)? as usize,
+            read_u16(data, 60)? as usize,
+            read_u16(data, 62)? as usize,
+        )
+    } else {
+        (
+            read_u32(data, 24)? as u64,
+            read_u32(data, 32)? as usize,
+            read_u16(data, 46)? as usize,
+            read_u16(data, 48)? as usize,
+            read_u16(data, 50)? as usize,
+        )
+    };
+
+    let min_sh = if is_64bit { 64 } else { 40 };
+    let mut raw_sections = Vec::with_capacity(shnum);
+    if shoff != 0 && shentsize >= min_sh {
+        for i in 0..shnum {
+            let base = shoff + i * shentsize;
+            if base + min_sh > data.len() {
+                break;
+            }
+            raw_sections.push(read_section(data, base, is_64bit)?);
+        }
+    }
+
+    let shstrtab = section_slice(data, raw_sections.get(shstrndx));
+    let sections = raw_sections
+        .iter()
+        .map(|s| NativeSection {
+            name: read_cstr(shstrtab, s.name_idx as usize),
+            address: s.addr,
+            offset: s.offset,
+            size: s.size,
+        })
+        .collect();
+
+    let min_sym = if is_64bit { 24 } else { 16 };
+    let mut symbols = Vec::new();
+    for sec in &raw_sections {
+        if sec.sh_type != SHT_DYNSYM && sec.sh_type != SHT_SYMTAB {
+            continue;
+        }
+        let entsize = (sec.entsize as usize).max(min_sym);
+        let sym_data = section_slice(data, Some(sec));
+        let strtab = section_slice(data, raw_sections.get(sec.link as usize));
+        let count = sym_data.len() / entsize;
+        for i in 0..count {
+            if let Some(sym) = read_symbol(sym_data, i * entsize, strtab, is_64bit)? {
+                symbols.push(sym);
+            }
+        }
+    }
+
+    Ok(NativeLib {
+        name: name.into(),
+        arch,
+        is_64bit,
+        entry_point,
+        sections,
+        symbols,
+    })
+}
+
+struct RawSection {
+    name_idx: u32,
+    sh_type: u32,
+    addr: u64,
+    offset: u64,
+    size: u64,
+    link: u32,
+    entsize: u64,
+}
+
+fn read_section(data: &[u8], base: usize, is_64bit: bool) -> Result<RawSection> {
+    if is_64bit {
+        Ok(RawSection {
+            name_idx: read_u32(data, base)?,
+            sh_type: read_u32(data, base + 4)?,
+            addr: read_u64(data, base + 16)?,
+            offset: read_u64(data, base + 24)?,
+            size: read_u64(data, base + 32)?,
+            link: read_u32(data, base + 40)?,
+            entsize: read_u64(data, base + 56)?,
+        })
+    } else {
+        Ok(RawSection {
+            name_idx: read_u32(data, base)?,
+            sh_type: read_u32(data, base + 4)?,
+            addr: read_u32(data, base + 12)? as u64,
+            offset: read_u32(data, base + 16)? as u64,
+            size: read_u32(data, base + 20)? as u64,
+            link: read_u32(data, base + 24)?,
+            entsize: read_u32(data, base + 36)? as u64,
+        })
+    }
+}
+
+fn read_symbol(
+    sym_data: &[u8],
+    off: usize,
+    strtab: &[u8],
+    is_64bit: bool,
+) -> Result<Option<NativeSymbol>> {
+    let (st_name, st_info, st_shndx, st_value, st_size) = if is_64bit {
+        (
+            read_u32(sym_data, off)?,
+            sym_data[off + 4],
+            read_u16(sym_data, off + 6)?,
+            read_u64(sym_data, off + 8)?,
+            read_u64(sym_data, off + 16)?,
+        )
+    } else {
+        (
+            read_u32(sym_data, off)?,
+            sym_data[off + 12],
+            read_u16(sym_data, off + 14)?,
+            read_u32(sym_data, off + 4)? as u64,
+            read_u32(sym_data, off + 8)? as u64,
+        )
+    };
+
+    let name = read_cstr(strtab, st_name as usize);
+    if name.is_empty() {
+        return Ok(None);
+    }
+
+    let bind = st_info >> 4;
+    let sym_type = st_info & 0xf;
+    Ok(Some(NativeSymbol {
+        name,
+        address: st_value,
+        size: st_size,
+        is_function: sym_type == STT_FUNC,
+        is_exported: st_shndx != 0 && st_shndx < SHN_LORESERVE && (bind == 1 || bind == 2),
+    }))
 }
 
 fn map_machine(machine: u16) -> NativeArch {
@@ -80,196 +231,6 @@ fn read_cstr(table: &[u8], idx: usize) -> String {
     };
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
     String::from_utf8_lossy(&slice[..end]).into_owned()
-}
-
-struct RawSection {
-    name_idx: u32,
-    sh_type: u32,
-    addr: u64,
-    offset: u64,
-    size: u64,
-    link: u32,
-    entsize: u64,
-}
-
-fn parse_elf64(name: String, data: &[u8]) -> Result<NativeLib> {
-    if data.len() < 64 {
-        return Err(RsxError::InvalidElf {
-            reason: "truncated ELF64 header".into(),
-        });
-    }
-
-    let arch = map_machine(read_u16(data, 18)?);
-    let entry_point = read_u64(data, 24)?;
-    let shoff = read_u64(data, 40)? as usize;
-    let shentsize = read_u16(data, 58)? as usize;
-    let shnum = read_u16(data, 60)? as usize;
-    let shstrndx = read_u16(data, 62)? as usize;
-
-    let mut raw_sections = Vec::with_capacity(shnum);
-    if shoff != 0 && shentsize >= 64 {
-        for i in 0..shnum {
-            let base = shoff + i * shentsize;
-            if base + 64 > data.len() {
-                break;
-            }
-            raw_sections.push(RawSection {
-                name_idx: read_u32(data, base)?,
-                sh_type: read_u32(data, base + 4)?,
-                addr: read_u64(data, base + 16)?,
-                offset: read_u64(data, base + 24)?,
-                size: read_u64(data, base + 32)?,
-                link: read_u32(data, base + 40)?,
-                entsize: read_u64(data, base + 56)?,
-            });
-        }
-    }
-
-    let shstrtab = section_slice(data, raw_sections.get(shstrndx));
-    let sections = raw_sections
-        .iter()
-        .map(|s| NativeSection {
-            name: read_cstr(shstrtab, s.name_idx as usize),
-            address: s.addr,
-            offset: s.offset,
-            size: s.size,
-        })
-        .collect();
-
-    let mut symbols = Vec::new();
-    for sec in &raw_sections {
-        if sec.sh_type != SHT_DYNSYM && sec.sh_type != SHT_SYMTAB {
-            continue;
-        }
-        let entsize = if sec.entsize >= 24 {
-            sec.entsize as usize
-        } else {
-            24
-        };
-        let sym_data = section_slice(data, Some(sec));
-        let strtab = section_slice(data, raw_sections.get(sec.link as usize));
-        let count = sym_data.len() / entsize;
-        for i in 0..count {
-            let off = i * entsize;
-            let st_name = read_u32(sym_data, off)?;
-            let st_info = sym_data[off + 4];
-            let st_shndx = read_u16(sym_data, off + 6)?;
-            let st_value = read_u64(sym_data, off + 8)?;
-            let st_size = read_u64(sym_data, off + 16)?;
-            let sym_name = read_cstr(strtab, st_name as usize);
-            if sym_name.is_empty() {
-                continue;
-            }
-            let bind = st_info >> 4;
-            let sym_type = st_info & 0xf;
-            symbols.push(NativeSymbol {
-                name: sym_name,
-                address: st_value,
-                size: st_size,
-                is_function: sym_type == STT_FUNC,
-                is_exported: st_shndx != 0 && (bind == 1 || bind == 2),
-            });
-        }
-    }
-
-    Ok(NativeLib {
-        name,
-        arch,
-        is_64bit: true,
-        entry_point,
-        sections,
-        symbols,
-    })
-}
-
-fn parse_elf32(name: String, data: &[u8]) -> Result<NativeLib> {
-    if data.len() < 52 {
-        return Err(RsxError::InvalidElf {
-            reason: "truncated ELF32 header".into(),
-        });
-    }
-
-    let arch = map_machine(read_u16(data, 18)?);
-    let entry_point = read_u32(data, 24)? as u64;
-    let shoff = read_u32(data, 32)? as usize;
-    let shentsize = read_u16(data, 46)? as usize;
-    let shnum = read_u16(data, 48)? as usize;
-    let shstrndx = read_u16(data, 50)? as usize;
-
-    let mut raw_sections = Vec::with_capacity(shnum);
-    if shoff != 0 && shentsize >= 40 {
-        for i in 0..shnum {
-            let base = shoff + i * shentsize;
-            if base + 40 > data.len() {
-                break;
-            }
-            raw_sections.push(RawSection {
-                name_idx: read_u32(data, base)?,
-                sh_type: read_u32(data, base + 4)?,
-                addr: read_u32(data, base + 12)? as u64,
-                offset: read_u32(data, base + 16)? as u64,
-                size: read_u32(data, base + 20)? as u64,
-                link: read_u32(data, base + 24)?,
-                entsize: read_u32(data, base + 36)? as u64,
-            });
-        }
-    }
-
-    let shstrtab = section_slice(data, raw_sections.get(shstrndx));
-    let sections = raw_sections
-        .iter()
-        .map(|s| NativeSection {
-            name: read_cstr(shstrtab, s.name_idx as usize),
-            address: s.addr,
-            offset: s.offset,
-            size: s.size,
-        })
-        .collect();
-
-    let mut symbols = Vec::new();
-    for sec in &raw_sections {
-        if sec.sh_type != SHT_DYNSYM && sec.sh_type != SHT_SYMTAB {
-            continue;
-        }
-        let entsize = if sec.entsize >= 16 {
-            sec.entsize as usize
-        } else {
-            16
-        };
-        let sym_data = section_slice(data, Some(sec));
-        let strtab = section_slice(data, raw_sections.get(sec.link as usize));
-        let count = sym_data.len() / entsize;
-        for i in 0..count {
-            let off = i * entsize;
-            let st_name = read_u32(sym_data, off)?;
-            let st_value = read_u32(sym_data, off + 4)? as u64;
-            let st_size = read_u32(sym_data, off + 8)? as u64;
-            let st_info = sym_data[off + 12];
-            let st_shndx = read_u16(sym_data, off + 14)?;
-            let sym_name = read_cstr(strtab, st_name as usize);
-            if sym_name.is_empty() {
-                continue;
-            }
-            let bind = st_info >> 4;
-            let sym_type = st_info & 0xf;
-            symbols.push(NativeSymbol {
-                name: sym_name,
-                address: st_value,
-                size: st_size,
-                is_function: sym_type == STT_FUNC,
-                is_exported: st_shndx != 0 && (bind == 1 || bind == 2),
-            });
-        }
-    }
-
-    Ok(NativeLib {
-        name,
-        arch,
-        is_64bit: false,
-        entry_point,
-        sections,
-        symbols,
-    })
 }
 
 fn section_slice<'a>(data: &'a [u8], sec: Option<&RawSection>) -> &'a [u8] {

@@ -1,61 +1,61 @@
 pub mod registry;
 
 use crate::error::Result;
-use crate::ir::class::ClassNode;
-use crate::ir::method::MethodNode;
-use crate::ir::root::RootIr;
+use crate::ir::class::ClassDef;
+use crate::ir::method::{AnalysisState, MethodDef};
+use crate::ir::root::Program;
 use tracing::{info, instrument, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PassLevel {
-    Root,
+pub enum PassScope {
+    Program,
     Class,
     Method,
 }
 
-pub trait DecompilePass: Send + Sync {
+pub trait Pass: Send + Sync {
     fn name(&self) -> &str;
-    fn level(&self) -> PassLevel;
+    fn scope(&self) -> PassScope;
 
-    fn run_on_root(&self, _root: &mut RootIr) -> Result<()> {
+    fn run_program(&self, _program: &mut Program) -> Result<()> {
         Ok(())
     }
 
-    fn run_on_class(&self, _class: &mut ClassNode) -> Result<bool> {
+    fn run_class(&self, _class: &mut ClassDef) -> Result<bool> {
         Ok(true)
     }
 
-    fn run_on_method(&self, _method: &mut MethodNode) -> Result<()> {
+    fn run_method(&self, _method: &mut MethodDef) -> Result<()> {
         Ok(())
     }
 }
 
-pub struct PassManager {
-    passes: Vec<Box<dyn DecompilePass>>,
+pub struct Pipeline {
+    passes: Vec<Box<dyn Pass>>,
 }
 
-impl PassManager {
+impl Pipeline {
     pub fn new() -> Self {
         Self { passes: Vec::new() }
     }
 
-    pub fn add<P: DecompilePass + 'static>(&mut self, pass: P) -> &mut Self {
+    pub fn add<P: Pass + 'static>(&mut self, pass: P) -> &mut Self {
         self.passes.push(Box::new(pass));
         self
     }
 
-    #[instrument(skip_all, name = "pass_pipeline")]
-    pub fn run_all(&self, root: &mut RootIr) -> Result<()> {
+    #[instrument(skip_all, name = "pipeline")]
+    pub fn run(&self, program: &mut Program) -> Result<()> {
         for pass in &self.passes {
             info!(pass = pass.name(), "running pass");
 
-            match pass.level() {
-                PassLevel::Root => {
-                    pass.run_on_root(root)?;
+            match pass.scope() {
+                PassScope::Program => {
+                    pass.run_program(program)?;
                 }
-                PassLevel::Class | PassLevel::Method => {
-                    for class in &mut root.classes {
-                        self.run_on_class_tree(pass.as_ref(), class);
+                PassScope::Class | PassScope::Method => {
+                    for class in &mut program.classes {
+                        self.run_class_tree(pass.as_ref(), class);
                     }
                 }
             }
@@ -63,16 +63,11 @@ impl PassManager {
         Ok(())
     }
 
-    fn run_on_class_tree(&self, pass: &dyn DecompilePass, class: &mut ClassNode) {
-        let should_continue = match pass.run_on_class(class) {
+    fn run_class_tree(&self, pass: &dyn Pass, class: &mut ClassDef) {
+        let should_continue = match pass.run_class(class) {
             Ok(cont) => cont,
             Err(e) => {
-                warn!(
-                    pass = pass.name(),
-                    class = %class.full_name,
-                    error = %e,
-                    "pass failed on class"
-                );
+                warn!(pass = pass.name(), class = %class.full_name, error = %e, "pass failed");
                 return;
             }
         };
@@ -81,34 +76,30 @@ impl PassManager {
             return;
         }
 
-        if pass.level() == PassLevel::Method {
+        if pass.scope() == PassScope::Method {
             for method in &mut class.methods {
-                if let Err(e) = pass.run_on_method(method) {
-                    warn!(
-                        pass = pass.name(),
-                        method = %method.name,
-                        error = %e,
-                        "pass failed on method"
-                    );
+                if let Err(e) = pass.run_method(method) {
+                    warn!(pass = pass.name(), method = %method.name, error = %e, "pass failed");
+                    method.state = AnalysisState::Failed(e.to_string());
                 }
             }
         }
 
-        for inner in &mut class.inner_classes {
-            self.run_on_class_tree(pass, inner);
+        for nested in &mut class.nested {
+            self.run_class_tree(pass, nested);
         }
     }
 
-    pub fn pass_count(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.passes.len()
     }
 
-    pub fn list_passes(&self) -> Vec<&str> {
-        self.passes.iter().map(|p| p.name()).collect()
+    pub fn is_empty(&self) -> bool {
+        self.passes.is_empty()
     }
 }
 
-impl Default for PassManager {
+impl Default for Pipeline {
     fn default() -> Self {
         Self::new()
     }

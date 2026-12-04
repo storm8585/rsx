@@ -1,59 +1,57 @@
-use crate::ir::types::ArgType;
+use crate::ir::types::ValueType;
 use smallvec::SmallVec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum InsnType {
+pub enum Op {
     Const,
     ConstStr,
     ConstClass,
-    Arith,
+    Binary,
     Neg,
     Not,
-    Move,
-    MoveMulti,
+    Copy,
+    CopyMulti,
     Cast,
     Return,
-    Goto,
-    If,
+    Jump,
+    Branch,
     Switch,
-    SwitchData,
+    SwitchTable,
     Throw,
-    MoveException,
+    CatchException,
     CmpL,
     CmpG,
     MonitorEnter,
     MonitorExit,
     CheckCast,
     InstanceOf,
-    ArrayLength,
+    ArrayLen,
     FillArray,
     FillArrayData,
-    FilledNewArray,
-    Aget,
-    Aput,
+    NewFilledArray,
+    ArrayLoad,
+    ArrayStore,
     NewArray,
-    NewInstance,
-    Iget,
-    Iput,
-    Sget,
-    Sput,
-    Invoke,
-    MoveResult,
+    NewObject,
+    FieldLoad,
+    FieldStore,
+    StaticLoad,
+    StaticStore,
+    Call,
+    CallResult,
     Nop,
-    Ternary,
-    Constructor,
+    Select,
+    Construct,
     Break,
     Continue,
     StrConcat,
-    OneArg,
+    Wrap,
     Phi,
     RegionArg,
-    JavaJsr,
-    JavaRet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ArithOp {
+pub enum BinaryOp {
     Add,
     Sub,
     Mul,
@@ -68,7 +66,7 @@ pub enum ArithOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CompareOp {
+pub enum Cond {
     Eq,
     Ne,
     Lt,
@@ -78,43 +76,43 @@ pub enum CompareOp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RegisterRef {
-    pub reg_num: u16,
-    pub ssa_version: Option<u32>,
-    pub arg_type: ArgType,
+pub struct Reg {
+    pub index: u16,
+    pub version: Option<u32>,
+    pub ty: ValueType,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum InsnArg {
-    Register(RegisterRef),
-    Literal(i64),
-    LiteralStr(String),
-    TypeRef(ArgType),
-    Wrapped(Box<InsnNode>),
+pub enum Operand {
+    Reg(Reg),
+    Int(i64),
+    Str(String),
+    Type(ValueType),
+    Expr(Box<Instruction>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct InsnNode {
-    pub insn_type: InsnType,
-    pub result: Option<RegisterRef>,
-    pub args: SmallVec<[InsnArg; 3]>,
+pub struct Instruction {
+    pub op: Op,
+    pub dst: Option<Reg>,
+    pub operands: SmallVec<[Operand; 3]>,
     pub offset: u32,
-    pub extra: InsnExtra,
-    pub source_line: Option<u32>,
+    pub payload: OpPayload,
+    pub line: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-pub enum InsnExtra {
+pub enum OpPayload {
     #[default]
     None,
-    Arith(ArithOp),
-    Compare(CompareOp),
-    Invoke {
-        method_ref: String,
-        invoke_type: InvokeType,
+    Binary(BinaryOp),
+    Cond(Cond),
+    Call {
+        target: String,
+        kind: CallKind,
     },
     Field {
-        field_ref: String,
+        target: String,
     },
     Switch {
         keys: Vec<i32>,
@@ -123,32 +121,24 @@ pub enum InsnExtra {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InvokeType {
+pub enum CallKind {
     Virtual,
     Super,
     Direct,
     Static,
     Interface,
-    CustomDynamic,
+    Dynamic,
 }
 
-impl InsnNode {
-    pub fn new(insn_type: InsnType, offset: u32) -> Self {
+impl Instruction {
+    pub fn new(op: Op, offset: u32) -> Self {
         Self {
-            insn_type,
-            result: None,
-            args: SmallVec::new(),
+            op,
+            dst: None,
+            operands: SmallVec::new(),
             offset,
-            extra: InsnExtra::None,
-            source_line: None,
+            payload: OpPayload::None,
+            line: None,
         }
-    }
-
-    pub fn args_count(&self) -> usize {
-        self.args.len()
-    }
-
-    pub fn has_result(&self) -> bool {
-        self.result.is_some()
     }
 }

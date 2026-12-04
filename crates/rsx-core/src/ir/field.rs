@@ -1,11 +1,11 @@
-use crate::ir::access::AccessFlags;
-use crate::ir::types::ArgType;
+use crate::ir::access::Modifiers;
+use crate::ir::types::ValueType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FieldId(pub u32);
 
 #[derive(Debug, Clone)]
-pub enum FieldInitValue {
+pub enum ConstValue {
     Int(i64),
     Float(f64),
     String(String),
@@ -14,10 +14,10 @@ pub enum FieldInitValue {
 }
 
 #[derive(Debug, Clone)]
-pub struct FieldNode {
+pub struct FieldDef {
     pub id: FieldId,
     pub name: String,
-    pub field_type: ArgType,
-    pub access: AccessFlags,
-    pub initial_value: Option<FieldInitValue>,
+    pub ty: ValueType,
+    pub modifiers: Modifiers,
+    pub init: Option<ConstValue>,
 }
