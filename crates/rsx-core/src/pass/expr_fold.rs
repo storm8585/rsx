@@ -136,6 +136,7 @@ fn intermediate_blocks_safe(
     blocks: &[BasicBlock],
     b0: usize,
     b1: usize,
+    new_k: SsaKey,
     base_tries: &[usize],
     tries: &[TryRange],
 ) -> bool {
@@ -153,7 +154,7 @@ fn intermediate_blocks_safe(
             reached_b1 = true;
             continue;
         }
-        if cur == b0 || !visited.insert(cur) || visited.len() > 16 {
+        if cur == b0 || !visited.insert(cur) {
             return false;
         }
         let Some(blk) = blocks.get(cur) else {
@@ -162,7 +163,11 @@ fn intermediate_blocks_safe(
         if active_try_ranges(blk.start_offset, tries) != base_tries {
             return false;
         }
-        if blk.insns.iter().any(has_side_effect) {
+        if blk
+            .insns
+            .iter()
+            .any(|insn| has_side_effect(insn) || uses_reg(&insn.operands, new_k))
+        {
             return false;
         }
         for &succ in &blk.succs {
@@ -226,7 +231,7 @@ fn fuse_cross_block_constructors(blocks: &mut [BasicBlock], tries: &[TryRange]) 
         {
             continue;
         }
-        if !intermediate_blocks_safe(blocks, b0, b1, &base_tries, tries) {
+        if !intermediate_blocks_safe(blocks, b0, b1, new_k, &base_tries, tries) {
             continue;
         }
 
