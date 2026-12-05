@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::ir::{BasicBlock, Instruction, MethodDef, Op, OpPayload, Operand, Reg};
+use crate::ir::{BasicBlock, Instruction, MethodDef, Op, OpPayload, Operand, Reg, TryRange};
 use crate::pass::{Pass, PassScope};
 use std::collections::HashMap;
 
@@ -25,6 +25,10 @@ impl Pass for ExprFoldPass {
             fuse_call_results(&mut block.insns);
             fuse_constructors(&mut block.insns);
             debox_calls(&mut block.insns);
+            block.insns.retain(|i| i.op != Op::Nop);
+        }
+        fuse_cross_block_constructors(&mut method.blocks, &method.tries);
+        for block in &mut method.blocks {
             block.insns.retain(|i| i.op != Op::Nop);
         }
 
@@ -100,6 +104,138 @@ fn fuse_constructors(insns: &mut [Instruction]) {
             if !insns[j].operands.is_empty() {
                 insns[j].operands.remove(0);
             }
+        }
+    }
+}
+
+fn has_side_effect(insn: &Instruction) -> bool {
+    matches!(
+        insn.op,
+        Op::Call
+            | Op::Construct
+            | Op::FieldStore
+            | Op::StaticStore
+            | Op::ArrayStore
+            | Op::Throw
+            | Op::MonitorEnter
+            | Op::MonitorExit
+            | Op::Return
+    )
+}
+
+fn active_try_ranges(offset: u32, tries: &[TryRange]) -> Vec<usize> {
+    tries
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| offset >= t.start_offset && offset < t.end_offset)
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+fn intermediate_blocks_safe(
+    blocks: &[BasicBlock],
+    b0: usize,
+    b1: usize,
+    base_tries: &[usize],
+    tries: &[TryRange],
+) -> bool {
+    use std::collections::{HashSet, VecDeque};
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    for &succ in &blocks[b0].succs {
+        queue.push_back(succ.0 as usize);
+    }
+
+    let mut reached_b1 = false;
+    while let Some(cur) = queue.pop_front() {
+        if cur == b1 {
+            reached_b1 = true;
+            continue;
+        }
+        if cur == b0 || !visited.insert(cur) || visited.len() > 16 {
+            return false;
+        }
+        let Some(blk) = blocks.get(cur) else {
+            return false;
+        };
+        if active_try_ranges(blk.start_offset, tries) != base_tries {
+            return false;
+        }
+        if blk.insns.iter().any(has_side_effect) {
+            return false;
+        }
+        for &succ in &blk.succs {
+            queue.push_back(succ.0 as usize);
+        }
+    }
+    reached_b1
+}
+
+fn fuse_cross_block_constructors(blocks: &mut [BasicBlock], tries: &[TryRange]) {
+    let mut new_sites = Vec::new();
+    for (b0, block) in blocks.iter().enumerate() {
+        for (i0, insn) in block.insns.iter().enumerate() {
+            if insn.op == Op::NewObject
+                && let Some(k) = insn.dst.as_ref().and_then(key)
+            {
+                new_sites.push((b0, i0, k));
+            }
+        }
+    }
+
+    for (b0, i0, new_k) in new_sites {
+        if blocks[b0].insns[i0].op != Op::NewObject {
+            continue;
+        }
+        if blocks[b0].insns[i0 + 1..]
+            .iter()
+            .any(|insn| uses_reg(&insn.operands, new_k) || has_side_effect(insn))
+        {
+            continue;
+        }
+
+        let mut init_sites = Vec::new();
+        for (b1, block) in blocks.iter().enumerate() {
+            if b1 == b0 {
+                continue;
+            }
+            for (j1, cand) in block.insns.iter().enumerate() {
+                if cand.op == Op::Call
+                    && let OpPayload::Call { target, .. } = &cand.payload
+                    && target.contains(".<init>(")
+                    && let Some(Operand::Reg(recv)) = cand.operands.first()
+                    && key(recv) == Some(new_k)
+                {
+                    init_sites.push((b1, j1));
+                }
+            }
+        }
+
+        if init_sites.len() != 1 {
+            continue;
+        }
+        let (b1, j1) = init_sites[0];
+        let base_tries = active_try_ranges(blocks[b0].start_offset, tries);
+        if active_try_ranges(blocks[b1].start_offset, tries) != base_tries {
+            continue;
+        }
+        if blocks[b1].insns[..j1]
+            .iter()
+            .any(|insn| uses_reg(&insn.operands, new_k) || has_side_effect(insn))
+        {
+            continue;
+        }
+        if !intermediate_blocks_safe(blocks, b0, b1, &base_tries, tries) {
+            continue;
+        }
+
+        let dst = blocks[b0].insns[i0].dst.take();
+        blocks[b0].insns[i0].op = Op::Nop;
+        blocks[b1].insns[j1].op = Op::Construct;
+        blocks[b1].insns[j1].dst = dst;
+        if !blocks[b1].insns[j1].operands.is_empty() {
+            blocks[b1].insns[j1].operands.remove(0);
         }
     }
 }
@@ -427,5 +563,150 @@ mod tests {
         assert_eq!(m.blocks[0].insns[0].op, Op::Const);
         assert_eq!(m.blocks[0].insns[1].op, Op::Return);
         assert!(matches!(m.blocks[0].insns[1].operands[0], Operand::Expr(_)));
+    }
+
+    #[test]
+    fn fuses_cross_block_new_object_and_init() {
+        use crate::ir::CallKind;
+
+        let obj_ty = ValueType::object("com.example.HomeUiState");
+        let obj_reg = Reg {
+            index: 0,
+            version: Some(1),
+            ty: obj_ty.clone(),
+        };
+
+        let mut new_obj = Instruction::new(Op::NewObject, 0);
+        new_obj.dst = Some(obj_reg.clone());
+
+        let mut blk0 = BasicBlock::new(BlockId(0), 0);
+        blk0.insns = vec![new_obj];
+        blk0.succs = vec![BlockId(1)].into();
+
+        let mut arg_c = Instruction::new(Op::Const, 1);
+        arg_c.dst = Some(reg(1, 1));
+        arg_c.operands.push(Operand::Int(42));
+
+        let mut init_call = Instruction::new(Op::Call, 2);
+        init_call.payload = OpPayload::Call {
+            target: "com.example.HomeUiState.<init>(int): void".into(),
+            kind: CallKind::Direct,
+            ret_type: ValueType::VOID,
+            param_types: vec![ValueType::INT],
+        };
+        init_call.operands.push(Operand::Reg(obj_reg.clone()));
+        init_call.operands.push(Operand::Reg(reg(1, 1)));
+
+        let mut ret = Instruction::new(Op::Return, 3);
+        ret.operands.push(Operand::Reg(obj_reg));
+
+        let mut blk1 = BasicBlock::new(BlockId(1), 4);
+        blk1.preds = vec![BlockId(0)].into();
+        blk1.insns = vec![arg_c, init_call, ret];
+
+        let mut m = MethodDef::new(MethodId(0), "build".into(), Modifiers::PUBLIC);
+        m.blocks = vec![blk0, blk1];
+
+        ExprFoldPass.run_method(&mut m).unwrap();
+        assert!(
+            m.blocks[0].insns.is_empty(),
+            "NewObject should be removed from block 0"
+        );
+        assert_eq!(m.blocks[1].insns[0].op, Op::Return);
+        let Operand::Expr(ctor) = &m.blocks[1].insns[0].operands[0] else {
+            panic!(
+                "expected Return(Construct(...)), got {:?}",
+                m.blocks[1].insns
+            );
+        };
+        assert_eq!(ctor.op, Op::Construct);
+        assert_eq!(ctor.operands.len(), 1);
+    }
+
+    #[test]
+    fn does_not_fold_copy_into_phi_for_swap_loop() {
+        // Loop swap: a_next = Copy(b_phi); b_next = Copy(a_phi)
+        // Folding Copy into Phi would turn `a = b; b = a` into clobbered sequential copies.
+        let mut phi_a = Instruction::new(Op::Phi, 0);
+        phi_a.dst = Some(reg(0, 1));
+        phi_a.operands = vec![Operand::Reg(reg(0, 0)), Operand::Reg(reg(2, 1))].into();
+
+        let mut phi_b = Instruction::new(Op::Phi, 1);
+        phi_b.dst = Some(reg(1, 1));
+        phi_b.operands = vec![Operand::Reg(reg(1, 0)), Operand::Reg(reg(3, 1))].into();
+
+        let mut blk0 = BasicBlock::new(BlockId(0), 0);
+        blk0.preds = vec![BlockId(0), BlockId(1)].into();
+        blk0.succs = vec![BlockId(1)].into();
+        blk0.insns = vec![phi_a, phi_b];
+
+        let mut copy_a = Instruction::new(Op::Copy, 2);
+        copy_a.dst = Some(reg(2, 1));
+        copy_a.operands.push(Operand::Reg(reg(1, 1)));
+
+        let mut copy_b = Instruction::new(Op::Copy, 3);
+        copy_b.dst = Some(reg(3, 1));
+        copy_b.operands.push(Operand::Reg(reg(0, 1)));
+
+        let mut blk1 = BasicBlock::new(BlockId(1), 4);
+        blk1.preds = vec![BlockId(0)].into();
+        blk1.succs = vec![BlockId(0)].into();
+        blk1.insns = vec![copy_a, copy_b];
+
+        let mut m = MethodDef::new(MethodId(0), "swap".into(), Modifiers::PUBLIC);
+        m.blocks = vec![blk0, blk1];
+
+        ExprFoldPass.run_method(&mut m).unwrap();
+        // Both Copy instructions in block 1 must remain intact so Phi edges don't clobber each other.
+        assert_eq!(m.blocks[1].insns.len(), 2);
+        assert_eq!(m.blocks[0].insns[0].operands[1], Operand::Reg(reg(2, 1)));
+        assert_eq!(m.blocks[0].insns[1].operands[1], Operand::Reg(reg(3, 1)));
+    }
+
+    #[test]
+    fn skips_cross_block_constructor_fusion_across_side_effect_or_try() {
+        use crate::ir::CallKind;
+
+        let obj_ty = ValueType::object("com.example.HomeUiState");
+        let obj_reg = Reg {
+            index: 0,
+            version: Some(1),
+            ty: obj_ty.clone(),
+        };
+
+        let mut new_obj = Instruction::new(Op::NewObject, 0);
+        new_obj.dst = Some(obj_reg.clone());
+
+        let mut blk0 = BasicBlock::new(BlockId(0), 0);
+        blk0.insns = vec![new_obj];
+        blk0.succs = vec![BlockId(1)].into();
+
+        let mut side_call = Instruction::new(Op::Call, 2);
+        side_call.payload = OpPayload::Call {
+            target: "com.example.Logger.log(): void".into(),
+            kind: CallKind::Static,
+            ret_type: ValueType::VOID,
+            param_types: Vec::new(),
+        };
+
+        let mut init_call = Instruction::new(Op::Call, 4);
+        init_call.payload = OpPayload::Call {
+            target: "com.example.HomeUiState.<init>(): void".into(),
+            kind: CallKind::Direct,
+            ret_type: ValueType::VOID,
+            param_types: Vec::new(),
+        };
+        init_call.operands.push(Operand::Reg(obj_reg));
+
+        let mut blk1 = BasicBlock::new(BlockId(1), 2);
+        blk1.preds = vec![BlockId(0)].into();
+        blk1.insns = vec![side_call, init_call];
+
+        let mut m = MethodDef::new(MethodId(0), "sideEffect".into(), Modifiers::PUBLIC);
+        m.blocks = vec![blk0, blk1];
+
+        ExprFoldPass.run_method(&mut m).unwrap();
+        assert_eq!(m.blocks[0].insns.len(), 1);
+        assert_eq!(m.blocks[0].insns[0].op, Op::NewObject);
     }
 }

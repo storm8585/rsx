@@ -268,8 +268,29 @@ fn emit_method_with_resources(
     }
 
     let (mut ctx, phi_decls) = EmitCtx::new(class_name, method, resources);
+    let mut ternary_dsts: HashSet<(u16, Option<u32>)> = HashSet::new();
+    if let Some(region) = &method.region {
+        let mut copy_counts: HashMap<(u16, Option<u32>), usize> = HashMap::new();
+        for copies in ctx.phi_copies.values() {
+            for (dst, _) in copies {
+                *copy_counts.entry((dst.index, dst.version)).or_insert(0) += 1;
+            }
+        }
+        collect_ternary_phi_dsts(
+            region,
+            &method.blocks,
+            &ctx,
+            &copy_counts,
+            &mut ternary_dsts,
+        );
+    }
     w.open_block();
     for reg in &phi_decls {
+        let key = (reg.index, reg.version);
+        if ternary_dsts.contains(&key) {
+            ctx.declared.remove(&key);
+            continue;
+        }
         let _ = write!(w, "{} ", reg.ty);
         write_reg(w, reg, &ctx);
         w.write(";");
@@ -340,6 +361,9 @@ fn emit_region(
                     && let Some((dst, t_val, e_val)) =
                         try_extract_ternary(cur_then, else_reg, blocks, ctx)
                 {
+                    if ctx.declared.insert((dst.index, dst.version)) {
+                        let _ = write!(w, "{} ", dst.ty);
+                    }
                     write_reg(w, &dst, ctx);
                     w.write(" = (");
                     write_cond_expr(w, *cond, lhs, rhs, ctx);
@@ -363,6 +387,9 @@ fn emit_region(
                 && let Some((dst, t_val, e_val)) =
                     try_extract_ternary(cur_then, else_reg, blocks, ctx)
             {
+                if ctx.declared.insert((dst.index, dst.version)) {
+                    let _ = write!(w, "{} ", dst.ty);
+                }
                 write_reg(w, &dst, ctx);
                 w.write(" = (");
                 write_cond_expr(w, *cond, lhs, rhs, ctx);
@@ -649,6 +676,58 @@ fn single_phi_copy_block<'a>(
         Some(&copies[0])
     } else {
         None
+    }
+}
+
+fn collect_ternary_phi_dsts(
+    region: &Region,
+    blocks: &[BasicBlock],
+    ctx: &EmitCtx<'_>,
+    copy_counts: &HashMap<(u16, Option<u32>), usize>,
+    out: &mut HashSet<(u16, Option<u32>)>,
+) {
+    match region {
+        Region::Seq(items) => {
+            for item in items {
+                collect_ternary_phi_dsts(item, blocks, ctx, copy_counts, out);
+            }
+        }
+        Region::If {
+            then_region,
+            else_region,
+            ..
+        } => {
+            if let Some(else_reg) = else_region
+                && let Some((dst, _, _)) = try_extract_ternary(then_region, else_reg, blocks, ctx)
+            {
+                let key = (dst.index, dst.version);
+                if copy_counts.get(&key).copied().unwrap_or(0) <= 2 {
+                    out.insert(key);
+                }
+            }
+            collect_ternary_phi_dsts(then_region, blocks, ctx, copy_counts, out);
+            if let Some(else_reg) = else_region {
+                collect_ternary_phi_dsts(else_reg, blocks, ctx, copy_counts, out);
+            }
+        }
+        Region::Loop { body, .. } | Region::DoWhile { body, .. } => {
+            collect_ternary_phi_dsts(body, blocks, ctx, copy_counts, out);
+        }
+        Region::Switch { cases, default, .. } => {
+            for (_, body) in cases {
+                collect_ternary_phi_dsts(body, blocks, ctx, copy_counts, out);
+            }
+            if let Some(def) = default {
+                collect_ternary_phi_dsts(def, blocks, ctx, copy_counts, out);
+            }
+        }
+        Region::TryCatch { body, catches } => {
+            collect_ternary_phi_dsts(body, blocks, ctx, copy_counts, out);
+            for (_, catch_body) in catches {
+                collect_ternary_phi_dsts(catch_body, blocks, ctx, copy_counts, out);
+            }
+        }
+        Region::Block(_) | Region::Break | Region::Continue => {}
     }
 }
 

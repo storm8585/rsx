@@ -57,12 +57,16 @@ fn extract_str_literal(op: &Operand) -> Option<&str> {
 }
 
 pub fn recover_param_names(method: &MethodDef) -> HashMap<usize, String> {
-    let reg_to_param: HashMap<u16, usize> = method
-        .param_reg_map()
+    let param_map = method.param_reg_map();
+    let this_reg = param_map
+        .iter()
+        .find_map(|(r, p)| if p.is_none() { Some(*r) } else { None });
+    let reg_to_param: HashMap<u16, usize> = param_map
         .into_iter()
         .filter_map(|(r, p)| p.map(|idx| (r, idx)))
         .collect();
     let mut recovered = HashMap::new();
+    let mut used_names = HashSet::new();
 
     for blk in &method.blocks {
         for insn in &blk.insns {
@@ -73,11 +77,46 @@ pub fn recover_param_names(method: &MethodDef) -> HashMap<usize, String> {
                 && let Some(name) = insn.operands.get(1).and_then(extract_str_literal)
                 && let Some(&p_idx) = reg_to_param.get(&r.index)
                 && !name.is_empty()
+                && used_names.insert(name.to_string())
             {
                 recovered.entry(p_idx).or_insert_with(|| name.to_string());
             }
         }
     }
+
+    if method.is_constructor()
+        && let Some(this_r) = this_reg
+    {
+        for blk in &method.blocks {
+            for insn in &blk.insns {
+                if insn.op == Op::FieldStore
+                    && let OpPayload::Field { target } = &insn.payload
+                    && let Some(Operand::Reg(val)) = insn.operands.first()
+                    && val.version.is_none_or(|v| v == 0)
+                    && let Some(&p_idx) = reg_to_param.get(&val.index)
+                    && let Some(Operand::Reg(recv)) = insn.operands.get(1)
+                    && recv.index == this_r
+                    && recv.version.is_none_or(|v| v == 0)
+                {
+                    let field_name = target
+                        .split(':')
+                        .next()
+                        .unwrap_or(target)
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("");
+                    if !field_name.is_empty()
+                        && !field_name.contains('$')
+                        && !recovered.contains_key(&p_idx)
+                        && used_names.insert(field_name.to_string())
+                    {
+                        recovered.insert(p_idx, field_name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     recovered
 }
 
@@ -109,6 +148,9 @@ fn is_compose_boilerplate(insn: &Instruction) -> bool {
         "androidx.compose.runtime.ComposerKt.isTraceInProgress"
             | "androidx.compose.runtime.ComposerKt.traceEventStart"
             | "androidx.compose.runtime.ComposerKt.traceEventEnd"
+            | "androidx.compose.runtime.ComposerKt.sourceInformation"
+            | "androidx.compose.runtime.ComposerKt.sourceInformationMarkerStart"
+            | "androidx.compose.runtime.ComposerKt.sourceInformationMarkerEnd"
             | "androidx.compose.runtime.Composer.startRestartGroup"
             | "androidx.compose.runtime.Composer.endRestartGroup"
             | "androidx.compose.runtime.Composer.startReplaceGroup"
@@ -136,6 +178,7 @@ struct KtEmitCtx<'a> {
     param_names: HashMap<u16, String>,
     local_names: HashMap<(u16, Option<u32>), String>,
     declared: HashSet<(u16, Option<u32>)>,
+    zero_regs: HashSet<(u16, Option<u32>)>,
     phi_copies: HashMap<u32, Vec<(Reg, Operand)>>,
     resources: &'a HashMap<u32, String>,
 }
@@ -312,10 +355,25 @@ impl<'a> KtEmitCtx<'a> {
             }
         };
 
+        let mut zero_regs: HashSet<(u16, Option<u32>)> = HashSet::new();
         for blk in &method.blocks {
             for insn in &blk.insns {
                 if let Some(dst) = &insn.dst {
                     assign_local(dst);
+                    let is_zero = match insn.op {
+                        Op::Const => matches!(insn.operands.first(), Some(Operand::Int(0))),
+                        Op::Copy => match insn.operands.first() {
+                            Some(Operand::Int(0)) => true,
+                            Some(Operand::Reg(src)) => {
+                                zero_regs.contains(&(src.index, src.version))
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if is_zero {
+                        zero_regs.insert((dst.index, dst.version));
+                    }
                 }
             }
         }
@@ -361,6 +419,7 @@ impl<'a> KtEmitCtx<'a> {
             param_names,
             local_names,
             declared: seen_decls,
+            zero_regs,
             phi_copies,
             resources,
         };
@@ -545,8 +604,29 @@ fn emit_kt_method_with_resources(
     }
 
     let (mut ctx, phi_decls) = KtEmitCtx::new(class_name, method, &recovered, resources);
+    let mut ternary_dsts: HashSet<(u16, Option<u32>)> = HashSet::new();
+    if let Some(region) = &method.region {
+        let mut copy_counts: HashMap<(u16, Option<u32>), usize> = HashMap::new();
+        for copies in ctx.phi_copies.values() {
+            for (dst, _) in copies {
+                *copy_counts.entry((dst.index, dst.version)).or_insert(0) += 1;
+            }
+        }
+        collect_ternary_phi_dsts(
+            region,
+            &method.blocks,
+            &ctx,
+            &copy_counts,
+            &mut ternary_dsts,
+        );
+    }
     w.open_block();
     for reg in &phi_decls {
+        let key = (reg.index, reg.version);
+        if ternary_dsts.contains(&key) {
+            ctx.declared.remove(&key);
+            continue;
+        }
         w.write("var ");
         write_reg(w, reg, &ctx);
         w.write(": ");
@@ -709,6 +789,9 @@ fn emit_kt_region(
                     && let Some((dst, t_val, e_val)) =
                         try_extract_ternary(cur_then, else_reg, blocks, ctx)
                 {
+                    if ctx.declared.insert((dst.index, dst.version)) {
+                        w.write("val ");
+                    }
                     write_reg(w, &dst, ctx);
                     w.write(" = if (");
                     write_cond_expr(w, *cond, lhs, rhs, ctx);
@@ -731,6 +814,9 @@ fn emit_kt_region(
                 && let Some((dst, t_val, e_val)) =
                     try_extract_ternary(cur_then, else_reg, blocks, ctx)
             {
+                if ctx.declared.insert((dst.index, dst.version)) {
+                    w.write("val ");
+                }
                 write_reg(w, &dst, ctx);
                 w.write(" = if (");
                 write_cond_expr(w, *cond, lhs, rhs, ctx);
@@ -896,6 +982,58 @@ fn single_phi_copy_block<'a>(
         Some(&copies[0])
     } else {
         None
+    }
+}
+
+fn collect_ternary_phi_dsts(
+    region: &Region,
+    blocks: &[BasicBlock],
+    ctx: &KtEmitCtx<'_>,
+    copy_counts: &HashMap<(u16, Option<u32>), usize>,
+    out: &mut HashSet<(u16, Option<u32>)>,
+) {
+    match region {
+        Region::Seq(items) => {
+            for item in items {
+                collect_ternary_phi_dsts(item, blocks, ctx, copy_counts, out);
+            }
+        }
+        Region::If {
+            then_region,
+            else_region,
+            ..
+        } => {
+            if let Some(else_reg) = else_region
+                && let Some((dst, _, _)) = try_extract_ternary(then_region, else_reg, blocks, ctx)
+            {
+                let key = (dst.index, dst.version);
+                if copy_counts.get(&key).copied().unwrap_or(0) <= 2 {
+                    out.insert(key);
+                }
+            }
+            collect_ternary_phi_dsts(then_region, blocks, ctx, copy_counts, out);
+            if let Some(else_reg) = else_region {
+                collect_ternary_phi_dsts(else_reg, blocks, ctx, copy_counts, out);
+            }
+        }
+        Region::Loop { body, .. } | Region::DoWhile { body, .. } => {
+            collect_ternary_phi_dsts(body, blocks, ctx, copy_counts, out);
+        }
+        Region::Switch { cases, default, .. } => {
+            for (_, body) in cases {
+                collect_ternary_phi_dsts(body, blocks, ctx, copy_counts, out);
+            }
+            if let Some(def) = default {
+                collect_ternary_phi_dsts(def, blocks, ctx, copy_counts, out);
+            }
+        }
+        Region::TryCatch { body, catches } => {
+            collect_ternary_phi_dsts(body, blocks, ctx, copy_counts, out);
+            for (_, catch_body) in catches {
+                collect_ternary_phi_dsts(catch_body, blocks, ctx, copy_counts, out);
+            }
+        }
+        Region::Block(_) | Region::Break | Region::Continue => {}
     }
 }
 
@@ -1402,6 +1540,15 @@ fn const_int_value(op: &Operand) -> Option<i64> {
     }
 }
 
+fn is_zero_arg(op: &Operand, ctx: &KtEmitCtx<'_>) -> bool {
+    match op {
+        Operand::Int(0) => true,
+        Operand::Expr(_) => const_int_value(op) == Some(0),
+        Operand::Reg(r) => ctx.zero_regs.contains(&(r.index, r.version)),
+        _ => false,
+    }
+}
+
 fn write_typed_operand(
     w: &mut SourceWriter,
     op: &Operand,
@@ -1746,12 +1893,11 @@ fn write_call_expr(w: &mut SourceWriter, insn: &Instruction, ctx: &KtEmitCtx<'_>
             && let Some(mask) = const_int_value(&call_args[call_args.len() - 2])
         {
             let user_args = &call_args[..call_args.len() - 2];
-            let marker = &call_args[call_args.len() - 1];
             let ext_offset = usize::from(
-                (mask & 1) != 0
+                kind == CallKind::Static
+                    && (mask & 1) != 0
                     && user_args.len() >= 2
-                    && &user_args[0] != marker
-                    && &user_args[1] == marker,
+                    && !is_zero_arg(&user_args[0], ctx),
             );
             if kind == CallKind::Static || insn.operands.is_empty() {
                 let _ = write!(w, "{short_owner}.{stripped_name}");
@@ -1764,7 +1910,10 @@ fn write_call_expr(w: &mut SourceWriter, insn: &Instruction, ctx: &KtEmitCtx<'_>
             w.write("(");
             let mut first = true;
             for (idx, arg) in user_args.iter().enumerate() {
-                if idx >= ext_offset && ((mask >> (idx - ext_offset)) & 1) != 0 {
+                if idx >= ext_offset
+                    && ((mask >> (idx - ext_offset)) & 1) != 0
+                    && is_zero_arg(arg, ctx)
+                {
                     continue;
                 }
                 if !first {
@@ -2047,5 +2196,246 @@ mod tests {
         assert!(kt.contains("TextKt.Text(title)"));
         assert!(!kt.contains("checkNotNullParameter"));
         assert!(!kt.contains("startRestartGroup"));
+    }
+
+    #[test]
+    fn emits_launch_default_without_dropping_receiver() {
+        let mut cls = ClassDef::new(ClassId(0), "com.example.App".into(), Modifiers::PUBLIC);
+        cls.source_file = Some("App.kt".into());
+        cls.super_class = Some("java.lang.Object".into());
+
+        let mut m = MethodDef::new(
+            MethodId(0),
+            "start".into(),
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        m.return_type = ValueType::VOID;
+        m.param_types = vec![
+            ValueType::object("kotlinx.coroutines.CoroutineScope"),
+            ValueType::object("kotlin.jvm.functions.Function2"),
+        ];
+        m.reg_count = 6;
+        m.in_regs = 2;
+
+        // Separate registers holding null/0 constants (as in real DEX register allocation).
+        let mut c_null1 = Instruction::new(Op::Const, 0);
+        c_null1.dst = Some(Reg {
+            index: 0,
+            version: Some(0),
+            ty: ValueType::object("java.lang.Object"),
+        });
+        c_null1.operands.push(Operand::Int(0));
+
+        let mut c_null2 = Instruction::new(Op::Const, 1);
+        c_null2.dst = Some(Reg {
+            index: 1,
+            version: Some(0),
+            ty: ValueType::object("java.lang.Object"),
+        });
+        c_null2.operands.push(Operand::Int(0));
+
+        let mut c_marker = Instruction::new(Op::Const, 2);
+        c_marker.dst = Some(Reg {
+            index: 2,
+            version: Some(0),
+            ty: ValueType::object("java.lang.Object"),
+        });
+        c_marker.operands.push(Operand::Int(0));
+
+        let mut call = Instruction::new(Op::Call, 3);
+        call.payload = OpPayload::Call {
+            target: "kotlinx.coroutines.BuildersKt.launch$default(kotlinx.coroutines.CoroutineScope, kotlin.coroutines.CoroutineContext, kotlinx.coroutines.CoroutineStart, kotlin.jvm.functions.Function2, int, java.lang.Object): kotlinx.coroutines.Job".into(),
+            kind: CallKind::Static,
+            ret_type: ValueType::object("kotlinx.coroutines.Job"),
+            param_types: vec![
+                ValueType::object("kotlinx.coroutines.CoroutineScope"),
+                ValueType::object("kotlin.coroutines.CoroutineContext"),
+                ValueType::object("kotlinx.coroutines.CoroutineStart"),
+                ValueType::object("kotlin.jvm.functions.Function2"),
+                ValueType::INT,
+                ValueType::object("java.lang.Object"),
+            ],
+        };
+        call.operands = vec![
+            Operand::Reg(Reg {
+                index: 4,
+                version: Some(0),
+                ty: ValueType::object("kotlinx.coroutines.CoroutineScope"),
+            }),
+            Operand::Reg(Reg {
+                index: 0,
+                version: Some(0),
+                ty: ValueType::object("java.lang.Object"),
+            }),
+            Operand::Reg(Reg {
+                index: 1,
+                version: Some(0),
+                ty: ValueType::object("java.lang.Object"),
+            }),
+            Operand::Reg(Reg {
+                index: 5,
+                version: Some(0),
+                ty: ValueType::object("kotlin.jvm.functions.Function2"),
+            }),
+            Operand::Int(3),
+            Operand::Reg(Reg {
+                index: 2,
+                version: Some(0),
+                ty: ValueType::object("java.lang.Object"),
+            }),
+        ]
+        .into();
+
+        let ret = Instruction::new(Op::Return, 4);
+        let mut blk = BasicBlock::new(BlockId(0), 0);
+        blk.insns = vec![c_null1, c_null2, c_marker, call, ret];
+        m.blocks.push(blk);
+        cls.methods.push(m);
+
+        let kt = emit_kotlin_class(&cls);
+        assert!(
+            kt.contains("BuildersKt.launch(p0, p1)"),
+            "expected BuildersKt.launch(p0, p1), got:\n{kt}"
+        );
+    }
+
+    #[test]
+    fn emits_companion_default_without_zero_args() {
+        let mut cls = ClassDef::new(ClassId(0), "com.example.App".into(), Modifiers::PUBLIC);
+        cls.source_file = Some("App.kt".into());
+        cls.super_class = Some("java.lang.Object".into());
+
+        let mut m = MethodDef::new(
+            MethodId(0),
+            "sharing".into(),
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        m.return_type = ValueType::VOID;
+        m.param_types = vec![ValueType::object(
+            "kotlinx.coroutines.flow.SharingStarted$Companion",
+        )];
+        m.reg_count = 3;
+        m.in_regs = 1;
+
+        let mut c_zero = Instruction::new(Op::Const, 0);
+        c_zero.dst = Some(Reg {
+            index: 0,
+            version: Some(0),
+            ty: ValueType::LONG,
+        });
+        c_zero.operands.push(Operand::Int(0));
+
+        let mut c_marker = Instruction::new(Op::Const, 1);
+        c_marker.dst = Some(Reg {
+            index: 1,
+            version: Some(0),
+            ty: ValueType::object("java.lang.Object"),
+        });
+        c_marker.operands.push(Operand::Int(0));
+
+        let mut call = Instruction::new(Op::Call, 2);
+        call.payload = OpPayload::Call {
+            target: "kotlinx.coroutines.flow.SharingStarted$Companion.WhileSubscribed$default(kotlinx.coroutines.flow.SharingStarted$Companion, long, long, int, java.lang.Object): kotlinx.coroutines.flow.SharingStarted".into(),
+            kind: CallKind::Virtual,
+            ret_type: ValueType::object("kotlinx.coroutines.flow.SharingStarted"),
+            param_types: vec![ValueType::LONG, ValueType::LONG, ValueType::INT, ValueType::object("java.lang.Object")],
+        };
+        call.operands = vec![
+            Operand::Reg(Reg {
+                index: 2,
+                version: Some(0),
+                ty: ValueType::object("kotlinx.coroutines.flow.SharingStarted$Companion"),
+            }),
+            Operand::Reg(Reg {
+                index: 0,
+                version: Some(0),
+                ty: ValueType::LONG,
+            }),
+            Operand::Reg(Reg {
+                index: 0,
+                version: Some(0),
+                ty: ValueType::LONG,
+            }),
+            Operand::Int(3),
+            Operand::Reg(Reg {
+                index: 1,
+                version: Some(0),
+                ty: ValueType::object("java.lang.Object"),
+            }),
+        ]
+        .into();
+
+        let ret = Instruction::new(Op::Return, 3);
+        let mut blk = BasicBlock::new(BlockId(0), 0);
+        blk.insns = vec![c_zero, c_marker, call, ret];
+        m.blocks.push(blk);
+        cls.methods.push(m);
+
+        let kt = emit_kotlin_class(&cls);
+        assert!(
+            kt.contains("p0.WhileSubscribed()"),
+            "expected p0.WhileSubscribed(), got:\n{kt}"
+        );
+    }
+
+    #[test]
+    fn recovers_constructor_param_names_from_field_stores() {
+        let mut cls = ClassDef::new(ClassId(0), "com.example.User".into(), Modifiers::PUBLIC);
+        cls.source_file = Some("User.kt".into());
+        cls.super_class = Some("java.lang.Object".into());
+
+        let mut ctor = MethodDef::new(MethodId(0), "<init>".into(), Modifiers::PUBLIC);
+        ctor.return_type = ValueType::VOID;
+        ctor.param_types = vec![ValueType::LONG, ValueType::object("java.lang.String")];
+        ctor.reg_count = 4;
+        ctor.in_regs = 4; // reg 0 = this, reg 1..2 = p0 (id: long), reg 3 = p1 (displayName)
+
+        let mut store_id = Instruction::new(Op::FieldStore, 0);
+        store_id.payload = OpPayload::Field {
+            target: "com.example.User.id: long".into(),
+        };
+        store_id.operands = vec![
+            Operand::Reg(Reg {
+                index: 1,
+                version: Some(0),
+                ty: ValueType::LONG,
+            }),
+            Operand::Reg(Reg {
+                index: 0,
+                version: Some(0),
+                ty: ValueType::object("com.example.User"),
+            }),
+        ]
+        .into();
+
+        let mut store_name = Instruction::new(Op::FieldStore, 1);
+        store_name.payload = OpPayload::Field {
+            target: "com.example.User.displayName: java.lang.String".into(),
+        };
+        store_name.operands = vec![
+            Operand::Reg(Reg {
+                index: 3,
+                version: Some(0),
+                ty: ValueType::object("java.lang.String"),
+            }),
+            Operand::Reg(Reg {
+                index: 0,
+                version: Some(0),
+                ty: ValueType::object("com.example.User"),
+            }),
+        ]
+        .into();
+
+        let ret = Instruction::new(Op::Return, 2);
+        let mut blk = BasicBlock::new(BlockId(0), 0);
+        blk.insns = vec![store_id, store_name, ret];
+        ctor.blocks.push(blk);
+        cls.methods.push(ctor);
+
+        let kt = emit_kotlin_class(&cls);
+        assert!(
+            kt.contains("constructor(id: Long, displayName: String)"),
+            "expected recovered constructor params, got:\n{kt}"
+        );
     }
 }

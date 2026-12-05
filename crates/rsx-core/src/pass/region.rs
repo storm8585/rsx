@@ -163,21 +163,46 @@ impl<'a> RegionCtx<'a> {
                         None
                     }
                 });
-                let body = if body_start == bid {
-                    Region::Block(bid)
+                let multi_insn_header = block.insns.len() > 1 && loop_cond.is_some();
+                let inner = if body_start == bid {
+                    None
                 } else {
                     self.loop_stack.push((bid, Some(exit)));
-                    let inner = self.build_seq(body_start, Some(bid));
+                    let r = self.build_seq(body_start, Some(bid));
                     self.loop_stack.pop();
-                    if block.insns.len() <= 1 && loop_cond.is_some() {
-                        inner
-                    } else {
-                        Region::Seq(vec![Region::Block(bid), inner])
-                    }
+                    Some(r)
+                };
+                let (final_cond, body) = if multi_insn_header && let Some((c, lhs, rhs)) = loop_cond
+                {
+                    let break_if = Region::If {
+                        cond_block: bid,
+                        cond: invert_cond(c),
+                        lhs,
+                        rhs,
+                        then_region: Box::new(Region::Break),
+                        else_region: None,
+                    };
+                    let body = match inner {
+                        Some(r) => Region::Seq(vec![break_if, r]),
+                        None => break_if,
+                    };
+                    (None, body)
+                } else {
+                    let body = match inner {
+                        Some(r) => {
+                            if block.insns.len() <= 1 && loop_cond.is_some() {
+                                r
+                            } else {
+                                Region::Seq(vec![Region::Block(bid), r])
+                            }
+                        }
+                        None => Region::Block(bid),
+                    };
+                    (loop_cond, body)
                 };
                 items.push(Region::Loop {
                     header: bid,
-                    cond: loop_cond,
+                    cond: final_cond,
                     body: Box::new(body),
                 });
                 self.active[b_idx] = false;

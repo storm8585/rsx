@@ -1,6 +1,6 @@
 mod resources;
 
-use resources::parse_resources_arsc;
+use resources::{parse_axml_package_name, parse_resources_arsc};
 use rsx_core::ir::Program;
 use rsx_core::{Result, RsxError};
 use rsx_dex::DexFile;
@@ -15,6 +15,7 @@ pub struct ApkReport {
     pub dex_entries: Vec<String>,
     pub so_entries: Vec<String>,
     pub has_manifest: bool,
+    pub manifest_package: Option<String>,
     pub has_resources: bool,
     pub total_entries: usize,
 }
@@ -39,6 +40,14 @@ pub fn load_apk(path: &Path, program: &mut Program) -> Result<ApkReport> {
 
         if name == "AndroidManifest.xml" {
             report.has_manifest = true;
+            buf.clear();
+            let cap = (entry.size() as usize).min(4 * 1024 * 1024);
+            if buf.capacity() < cap {
+                buf.reserve(cap - buf.capacity());
+            }
+            if entry.read_to_end(&mut buf).is_ok() {
+                report.manifest_package = parse_axml_package_name(&buf);
+            }
             continue;
         }
         if name == "resources.arsc" {

@@ -16,7 +16,7 @@ pub fn inspect_apk(
     combined: &mut Program,
     list_classes: bool,
     run_pipeline: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     let before_cls = combined.classes.len();
     let before_libs = combined.native_libs.len();
     let report = load_apk(path, combined)?;
@@ -72,7 +72,7 @@ pub fn inspect_apk(
     if list_classes {
         print_classes(new_classes);
     }
-    Ok(())
+    Ok(report.manifest_package)
 }
 
 pub fn inspect_so(path: &Path, combined: &mut Program) -> anyhow::Result<()> {
@@ -200,6 +200,55 @@ pub fn dump_matching_classes(program: &Program, filter: &str, lang: OutputLang) 
                 emit_class_with_resources(cls, lang, &program.resources)
             );
         }
+    }
+}
+
+const LIBRARY_PREFIXES: &[&str] = &[
+    "androidx.",
+    "android.",
+    "kotlin.",
+    "kotlinx.",
+    "com.google.",
+    "java.",
+    "javax.",
+    "org.jetbrains.",
+    "org.intellij.",
+    "coil.",
+    "coil3.",
+    "okhttp3.",
+    "okio.",
+    "retrofit2.",
+    "dagger.",
+    "hilt_aggregated_deps.",
+    "io.ktor.",
+    "com.squareup.",
+    "org.apache.",
+    "org.slf4j.",
+    "com.facebook.",
+];
+
+pub fn is_app_class(full_name: &str, manifest_package: Option<&str>) -> bool {
+    if let Some(pkg) = manifest_package {
+        return full_name == pkg
+            || full_name
+                .strip_prefix(pkg)
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('$'));
+    }
+    !LIBRARY_PREFIXES
+        .iter()
+        .any(|prefix| full_name.starts_with(prefix))
+}
+
+pub fn filter_app_classes(program: &mut Program, manifest_package: Option<&str>) {
+    let before = program.classes.len();
+    program
+        .classes
+        .retain(|cls| is_app_class(&cls.full_name, manifest_package));
+    let after = program.classes.len();
+    if let Some(pkg) = manifest_package {
+        println!("--app-only (manifest={pkg}): kept {after}/{before} classes");
+    } else {
+        println!("--app-only: kept {after}/{before} classes");
     }
 }
 

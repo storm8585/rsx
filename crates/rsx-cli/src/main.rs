@@ -49,6 +49,9 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = LangArg::Auto)]
     lang: LangArg,
 
+    #[arg(long)]
+    app_only: bool,
+
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
 }
@@ -75,6 +78,7 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let mut combined = Program::new();
+    let mut manifest_package: Option<String> = None;
 
     let stream_output = cli.output.is_some() && cli.dump.is_none();
 
@@ -90,11 +94,21 @@ fn main() -> anyhow::Result<()> {
             .to_ascii_lowercase();
 
         match ext.as_str() {
-            "apk" => inspect_apk(path, &mut combined, cli.classes, !stream_output)?,
+            "apk" => {
+                if let Some(pkg) = inspect_apk(path, &mut combined, cli.classes, !stream_output)?
+                    && manifest_package.is_none()
+                {
+                    manifest_package = Some(pkg);
+                }
+            }
             "so" => inspect_so(path, &mut combined)?,
             "dex" => inspect_dex(path, &mut combined, cli.classes)?,
             _ => println!("unsupported input format: {}", path.display()),
         }
+    }
+
+    if cli.app_only {
+        inspect::filter_app_classes(&mut combined, manifest_package.as_deref());
     }
 
     let lang: OutputLang = cli.lang.into();

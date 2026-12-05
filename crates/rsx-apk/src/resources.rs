@@ -2,8 +2,59 @@ use std::collections::HashMap;
 
 const RES_STRING_POOL_TYPE: u16 = 0x0001;
 const RES_TABLE_TYPE: u16 = 0x0002;
+const RES_XML_TYPE: u16 = 0x0003;
+const RES_XML_START_ELEMENT_TYPE: u16 = 0x0102;
 const RES_TABLE_PACKAGE_TYPE: u16 = 0x0200;
 const RES_TABLE_TYPE_TYPE: u16 = 0x0201;
+
+pub(crate) fn parse_axml_package_name(data: &[u8]) -> Option<String> {
+    if data.len() < 8 || r_u16(data, 0) != Some(RES_XML_TYPE) {
+        return None;
+    }
+    let header_size = r_u16(data, 2)? as usize;
+    let mut pos = header_size.max(8);
+    let mut strings: Vec<String> = Vec::new();
+
+    while pos + 8 <= data.len() {
+        let chunk_type = r_u16(data, pos)?;
+        let chunk_size = r_u32(data, pos + 4)? as usize;
+        if chunk_size < 8 || pos + chunk_size > data.len() {
+            break;
+        }
+        let chunk = &data[pos..pos + chunk_size];
+        if chunk_type == RES_STRING_POOL_TYPE {
+            strings = parse_string_pool(chunk);
+        } else if chunk_type == RES_XML_START_ELEMENT_TYPE {
+            let hdr_size = r_u16(chunk, 2)? as usize;
+            if hdr_size + 14 <= chunk.len() {
+                let name_idx = r_u32(chunk, hdr_size + 4)? as usize;
+                if strings.get(name_idx).map(String::as_str) == Some("manifest") {
+                    let attr_start = r_u16(chunk, hdr_size + 8)? as usize;
+                    let attr_size = r_u16(chunk, hdr_size + 10)? as usize;
+                    let attr_count = r_u16(chunk, hdr_size + 12)? as usize;
+                    if attr_size >= 12 {
+                        for a in 0..attr_count {
+                            let ap = hdr_size + attr_start + a * attr_size;
+                            if ap + 12 > chunk.len() {
+                                break;
+                            }
+                            let aname_idx = r_u32(chunk, ap + 4)? as usize;
+                            let aval_idx = r_u32(chunk, ap + 8)? as usize;
+                            if strings.get(aname_idx).map(String::as_str) == Some("package")
+                                && let Some(pkg) = strings.get(aval_idx)
+                                && !pkg.is_empty()
+                            {
+                                return Some(pkg.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += chunk_size;
+    }
+    None
+}
 
 fn r_u16(data: &[u8], off: usize) -> Option<u16> {
     data.get(off..off + 2)
