@@ -1,33 +1,108 @@
 use crate::Result;
-use crate::codegen::emit_class;
+use crate::codegen::{OutputLang, emit_class, emit_class_with_resources};
 use crate::ir::{ClassDef, Program};
 use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub fn save_program(program: &Program, out_dir: &Path) -> Result<usize> {
     let sources_root = out_dir.join("sources");
-    let written = AtomicUsize::new(0);
 
-    program
+    let paths: Vec<PathBuf> = program
         .classes
-        .par_iter()
-        .try_for_each(|cls| -> Result<()> {
-            let path = class_file_path(&sources_root, cls);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let code = emit_class(cls);
-            fs::write(&path, code)?;
-            written.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        })?;
+        .iter()
+        .map(|cls| class_file_path(&sources_root, cls))
+        .collect();
 
-    Ok(written.load(Ordering::Relaxed))
+    let mut dirs = HashSet::new();
+    for path in &paths {
+        if let Some(parent) = path.parent() {
+            dirs.insert(parent);
+        }
+    }
+    for dir in dirs {
+        fs::create_dir_all(dir)?;
+    }
+
+    let mut written = 0usize;
+    for (cls_chunk, path_chunk) in program.classes.chunks(256).zip(paths.chunks(256)) {
+        let rendered: Vec<(&PathBuf, String)> = cls_chunk
+            .par_iter()
+            .zip(path_chunk.par_iter())
+            .map(|(cls, path)| (path, emit_class(cls)))
+            .collect();
+
+        for (path, code) in rendered {
+            fs::write(path, code)?;
+            written += 1;
+        }
+    }
+
+    Ok(written)
+}
+
+pub fn save_classes_chunk(classes: &[ClassDef], out_dir: &Path) -> Result<usize> {
+    save_classes_chunk_with_lang(classes, out_dir, OutputLang::Java)
+}
+
+pub fn save_classes_chunk_with_lang(
+    classes: &[ClassDef],
+    out_dir: &Path,
+    lang: OutputLang,
+) -> Result<usize> {
+    let empty = HashMap::new();
+    save_classes_chunk_with_resources(classes, out_dir, lang, &empty)
+}
+
+pub fn save_classes_chunk_with_resources(
+    classes: &[ClassDef],
+    out_dir: &Path,
+    lang: OutputLang,
+    resources: &HashMap<u32, String>,
+) -> Result<usize> {
+    let sources_root = out_dir.join("sources");
+    let paths: Vec<PathBuf> = classes
+        .iter()
+        .map(|cls| {
+            let ext = if lang.is_kotlin_for(cls) {
+                "kt"
+            } else {
+                "java"
+            };
+            class_file_path_ext(&sources_root, cls, ext)
+        })
+        .collect();
+
+    let mut dirs = HashSet::new();
+    for path in &paths {
+        if let Some(parent) = path.parent() {
+            dirs.insert(parent);
+        }
+    }
+    for dir in dirs {
+        fs::create_dir_all(dir)?;
+    }
+
+    let rendered: Vec<(&PathBuf, String)> = classes
+        .par_iter()
+        .zip(paths.par_iter())
+        .map(|(cls, path)| (path, emit_class_with_resources(cls, lang, resources)))
+        .collect();
+
+    let mut written = 0usize;
+    for (path, code) in rendered {
+        fs::write(path, code)?;
+        written += 1;
+    }
+    Ok(written)
 }
 
 fn class_file_path(root: &Path, cls: &ClassDef) -> PathBuf {
+    class_file_path_ext(root, cls, "java")
+}
+
+fn class_file_path_ext(root: &Path, cls: &ClassDef, ext: &str) -> PathBuf {
     let mut dir = root.to_path_buf();
     if !cls.package.is_empty() {
         for part in cls.package.split('.') {
@@ -38,7 +113,7 @@ fn class_file_path(root: &Path, cls: &ClassDef) -> PathBuf {
         }
     }
     let file_stem = sanitize_segment(&cls.short_name);
-    dir.join(format!("{file_stem}.java"))
+    dir.join(format!("{file_stem}.{ext}"))
 }
 
 fn sanitize_segment(s: &str) -> String {

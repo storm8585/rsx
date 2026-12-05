@@ -1,6 +1,5 @@
 use crate::bytecode::code_item::CodeItem;
 use crate::bytecode::format::{opcode_format, payload_len};
-use crate::descriptor::parse_descriptor;
 use crate::dex::DexFile;
 use rsx_core::ir::{BinaryOp, CallKind, Cond, Instruction, Op, OpPayload, Operand, Reg, ValueType};
 use rsx_core::{Result, RsxError};
@@ -14,12 +13,20 @@ pub fn decode_method_insns(
         return Ok(Vec::new());
     }
     let code = CodeItem::parse(data, code_off)?;
-    let mut out = Vec::new();
+    decode_code_item_insns(dex, data, &code)
+}
+
+pub fn decode_code_item_insns(
+    dex: &DexFile<'_>,
+    data: &[u8],
+    code: &CodeItem,
+) -> Result<Vec<Instruction>> {
+    let mut out = Vec::with_capacity(code.insns_units);
     let mut idx = 0usize;
 
     while idx < code.insns_units {
         let unit = code.unit(data, idx)?;
-        if let Some(plen) = payload_len(&code, data, idx, unit)? {
+        if let Some(plen) = payload_len(code, data, idx, unit)? {
             idx += plen;
             continue;
         }
@@ -31,7 +38,7 @@ pub fn decode_method_insns(
             break;
         }
 
-        let insn = decode_one(dex, &code, data, idx, unit, op)?;
+        let insn = decode_one(dex, code, data, idx, unit, op)?;
         out.push(insn);
         idx += len;
     }
@@ -253,7 +260,7 @@ fn decode_one(
         }
         0x1c => {
             let type_idx = code.unit(data, idx + 1)? as u32;
-            let ty = parse_descriptor(&dex.get_type_name(type_idx)?);
+            let ty = dex.get_value_type(type_idx)?;
             insn.op = Op::ConstClass;
             insn.dst = Some(reg(byte1(unit), ValueType::object("java.lang.Class")));
             insn.operands.push(Operand::Type(ty));
@@ -270,7 +277,7 @@ fn decode_one(
         }
         0x1f => {
             let type_idx = code.unit(data, idx + 1)? as u32;
-            let ty = parse_descriptor(&dex.get_type_name(type_idx)?);
+            let ty = dex.get_value_type(type_idx)?;
             let r = byte1(unit);
             insn.op = Op::CheckCast;
             insn.dst = Some(reg(r, ty.clone()));
@@ -279,7 +286,7 @@ fn decode_one(
         }
         0x20 => {
             let type_idx = code.unit(data, idx + 1)? as u32;
-            let ty = parse_descriptor(&dex.get_type_name(type_idx)?);
+            let ty = dex.get_value_type(type_idx)?;
             insn.op = Op::InstanceOf;
             insn.dst = Some(reg(nibble2(unit), ValueType::BOOL));
             insn.operands
@@ -294,19 +301,94 @@ fn decode_one(
         }
         0x22 => {
             let type_idx = code.unit(data, idx + 1)? as u32;
-            let ty = parse_descriptor(&dex.get_type_name(type_idx)?);
+            let ty = dex.get_value_type(type_idx)?;
             insn.op = Op::NewObject;
             insn.dst = Some(reg(byte1(unit), ty.clone()));
             insn.operands.push(Operand::Type(ty));
         }
         0x23 => {
             let type_idx = code.unit(data, idx + 1)? as u32;
-            let ty = parse_descriptor(&dex.get_type_name(type_idx)?);
+            let ty = dex.get_value_type(type_idx)?;
             insn.op = Op::NewArray;
             insn.dst = Some(reg(nibble2(unit), ty.clone()));
             insn.operands
                 .push(Operand::Reg(reg(nibble3(unit), ValueType::INT)));
             insn.operands.push(Operand::Type(ty));
+        }
+        0x24 => {
+            let type_idx = code.unit(data, idx + 1)? as u32;
+            let ty = dex.get_value_type(type_idx)?;
+            let regs_word = code.unit(data, idx + 2)?;
+            let count = ((unit >> 12) & 0x0f) as usize;
+            let arg_regs = [
+                regs_word & 0x0f,
+                (regs_word >> 4) & 0x0f,
+                (regs_word >> 8) & 0x0f,
+                (regs_word >> 12) & 0x0f,
+                (unit >> 8) & 0x0f,
+            ];
+            insn.op = Op::FilledArray;
+            insn.operands.push(Operand::Type(ty));
+            for &r in arg_regs.iter().take(count.min(5)) {
+                insn.operands.push(Operand::Reg(reg(r, ValueType::VOID)));
+            }
+        }
+        0x25 => {
+            let type_idx = code.unit(data, idx + 1)? as u32;
+            let ty = dex.get_value_type(type_idx)?;
+            let start_reg = code.unit(data, idx + 2)?;
+            let count = byte1(unit);
+            insn.op = Op::FilledArray;
+            insn.operands.push(Operand::Type(ty));
+            for r in start_reg..start_reg.saturating_add(count) {
+                insn.operands.push(Operand::Reg(reg(r, ValueType::VOID)));
+            }
+        }
+        0x26 => {
+            let delta = read_u32_units(code, data, idx + 1)? as i32 as i64;
+            let table_off = branch_target(idx, delta, code.insns_units)? as usize;
+            if table_off + 4 <= code.insns_units && code.unit(data, table_off)? == 0x0300 {
+                let width = code.unit(data, table_off + 1)? as usize;
+                let size = read_u32_units(code, data, table_off + 2)? as usize;
+                let elem_ty = match width {
+                    1 => ValueType::BYTE,
+                    2 => ValueType::SHORT,
+                    8 => ValueType::LONG,
+                    _ => ValueType::INT,
+                };
+                let data_byte_off = code.insns_offset + (table_off + 4) * 2;
+                let count = size.min(64);
+                if width > 0 && data_byte_off + count * width <= data.len() {
+                    insn.op = Op::FilledArray;
+                    insn.dst = Some(reg(byte1(unit), ValueType::array(elem_ty.clone())));
+                    insn.operands.push(Operand::Type(ValueType::array(elem_ty)));
+                    for i in 0..count {
+                        let off = data_byte_off + i * width;
+                        let val: i64 = match width {
+                            1 => data[off] as i8 as i64,
+                            2 => i16::from_le_bytes([data[off], data[off + 1]]) as i64,
+                            4 => i32::from_le_bytes([
+                                data[off],
+                                data[off + 1],
+                                data[off + 2],
+                                data[off + 3],
+                            ]) as i64,
+                            8 => i64::from_le_bytes([
+                                data[off],
+                                data[off + 1],
+                                data[off + 2],
+                                data[off + 3],
+                                data[off + 4],
+                                data[off + 5],
+                                data[off + 6],
+                                data[off + 7],
+                            ]),
+                            _ => 0,
+                        };
+                        insn.operands.push(Operand::Int(val));
+                    }
+                }
+            }
         }
         0x27 => {
             insn.op = Op::Throw;
@@ -338,6 +420,32 @@ fn decode_one(
             insn.operands
                 .push(Operand::Reg(reg(byte1(unit), ValueType::INT)));
             insn.payload = OpPayload::Switch { keys, targets };
+        }
+        0x2d..=0x31 => {
+            let u1 = code.unit(data, idx + 1)?;
+            let (target, arg_ty) = match op {
+                0x2d | 0x2e => (
+                    "java.lang.Float.compare(float, float): int",
+                    ValueType::FLOAT,
+                ),
+                0x2f | 0x30 => (
+                    "java.lang.Double.compare(double, double): int",
+                    ValueType::DOUBLE,
+                ),
+                _ => ("java.lang.Long.compare(long, long): int", ValueType::LONG),
+            };
+            insn.op = Op::Call;
+            insn.dst = Some(reg(byte1(unit), ValueType::INT));
+            insn.payload = OpPayload::Call {
+                target: target.to_string(),
+                kind: CallKind::Static,
+                ret_type: ValueType::INT,
+                param_types: vec![arg_ty.clone(), arg_ty.clone()],
+            };
+            insn.operands
+                .push(Operand::Reg(reg(u1 & 0xff, arg_ty.clone())));
+            insn.operands
+                .push(Operand::Reg(reg((u1 >> 8) & 0xff, arg_ty)));
         }
         0x32..=0x37 => {
             let delta = code.unit(data, idx + 1)? as i16 as i64;
@@ -383,7 +491,7 @@ fn decode_one(
             let field_idx = code.unit(data, idx + 1)? as u32;
             let f = dex.field(field_idx)?;
             let name = dex.get_string(f.name_idx)?;
-            let ty = parse_descriptor(&dex.get_type_name(f.type_idx as u32)?);
+            let ty = dex.get_value_type(f.type_idx as u32)?;
             insn.op = Op::FieldLoad;
             insn.dst = Some(reg(nibble2(unit), ty));
             insn.operands
@@ -405,7 +513,7 @@ fn decode_one(
             let field_idx = code.unit(data, idx + 1)? as u32;
             let f = dex.field(field_idx)?;
             let name = dex.get_string(f.name_idx)?;
-            let ty = parse_descriptor(&dex.get_type_name(f.type_idx as u32)?);
+            let ty = dex.get_value_type(f.type_idx as u32)?;
             insn.op = Op::StaticLoad;
             insn.dst = Some(reg(byte1(unit), ty));
             insn.payload = OpPayload::Field { target: name };
@@ -423,8 +531,10 @@ fn decode_one(
             let method_idx = code.unit(data, idx + 1)? as u32;
             let m = dex.method(method_idx)?;
             let proto = dex.proto(m.proto_idx as u32)?;
-            let ret_type = parse_descriptor(&dex.get_type_name(proto.return_type_idx)?);
+            let ret_type = dex.get_value_type(proto.return_type_idx)?;
+            let param_indices = dex.type_list(proto.parameters_off)?;
             let sig = dex.method_signature(method_idx)?;
+            let kind = map_call_kind(op - 0x6e);
             let regs_word = code.unit(data, idx + 2)?;
             let count = ((unit >> 12) & 0x0f) as usize;
             let arg_regs = [
@@ -434,41 +544,78 @@ fn decode_one(
                 (regs_word >> 12) & 0x0f,
                 (unit >> 8) & 0x0f,
             ];
+            let mut param_types = Vec::with_capacity(param_indices.len());
+            for &ti in &param_indices {
+                param_types.push(dex.get_value_type(ti as u32)?);
+            }
             insn.op = Op::Call;
             insn.payload = OpPayload::Call {
                 target: sig,
-                kind: map_call_kind(op - 0x6e),
+                kind,
                 ret_type,
+                param_types: param_types.clone(),
             };
-            for &r in arg_regs.iter().take(count.min(5)) {
-                insn.operands.push(Operand::Reg(reg(r, ValueType::VOID)));
-            }
+            push_call_args(&mut insn, &arg_regs[..count.min(5)], kind, &param_types);
         }
         0x74..=0x78 => {
             let method_idx = code.unit(data, idx + 1)? as u32;
             let m = dex.method(method_idx)?;
             let proto = dex.proto(m.proto_idx as u32)?;
-            let ret_type = parse_descriptor(&dex.get_type_name(proto.return_type_idx)?);
+            let ret_type = dex.get_value_type(proto.return_type_idx)?;
+            let param_indices = dex.type_list(proto.parameters_off)?;
             let sig = dex.method_signature(method_idx)?;
+            let kind = map_call_kind(op - 0x74);
             let start_reg = code.unit(data, idx + 2)?;
             let count = byte1(unit);
+            let mut param_types = Vec::with_capacity(param_indices.len());
+            for &ti in &param_indices {
+                param_types.push(dex.get_value_type(ti as u32)?);
+            }
             insn.op = Op::Call;
             insn.payload = OpPayload::Call {
                 target: sig,
-                kind: map_call_kind(op - 0x74),
+                kind,
                 ret_type,
+                param_types: param_types.clone(),
             };
-            for r in start_reg..start_reg.saturating_add(count) {
-                insn.operands.push(Operand::Reg(reg(r, ValueType::VOID)));
+            let mut slot = 0usize;
+            let total = count as usize;
+            if kind != CallKind::Static && slot < total {
+                insn.operands.push(Operand::Reg(reg(
+                    start_reg.saturating_add(slot as u16),
+                    ValueType::VOID,
+                )));
+                slot += 1;
+            }
+            for ty in param_types {
+                if slot >= total {
+                    break;
+                }
+                let width = if ty.is_wide() { 2 } else { 1 };
+                insn.operands
+                    .push(Operand::Reg(reg(start_reg.saturating_add(slot as u16), ty)));
+                slot += width;
             }
         }
         0x7b..=0x8f => {
-            insn.op = match op {
-                0x7b | 0x7d | 0x7f | 0x80 => Op::Neg,
-                0x7c | 0x7e => Op::Not,
-                _ => Op::Cast,
+            let (ir_op, dst_ty) = match op {
+                0x7b => (Op::Neg, ValueType::INT),
+                0x7c => (Op::Not, ValueType::INT),
+                0x7d => (Op::Neg, ValueType::LONG),
+                0x7e => (Op::Not, ValueType::LONG),
+                0x7f => (Op::Neg, ValueType::FLOAT),
+                0x80 => (Op::Neg, ValueType::DOUBLE),
+                0x81 | 0x88 => (Op::Cast, ValueType::LONG),
+                0x82 | 0x85 | 0x8c => (Op::Cast, ValueType::FLOAT),
+                0x83 | 0x86 | 0x89 => (Op::Cast, ValueType::DOUBLE),
+                0x84 | 0x87 | 0x8a => (Op::Cast, ValueType::INT),
+                0x8d => (Op::Cast, ValueType::BYTE),
+                0x8e => (Op::Cast, ValueType::CHAR),
+                0x8f => (Op::Cast, ValueType::SHORT),
+                _ => (Op::Cast, ValueType::VOID),
             };
-            insn.dst = Some(reg(nibble2(unit), ValueType::VOID));
+            insn.op = ir_op;
+            insn.dst = Some(reg(nibble2(unit), dst_ty));
             insn.operands
                 .push(Operand::Reg(reg(nibble3(unit), ValueType::VOID)));
         }
@@ -523,6 +670,29 @@ fn decode_one(
     }
 
     Ok(insn)
+}
+
+fn push_call_args(
+    insn: &mut Instruction,
+    arg_regs: &[u16],
+    kind: CallKind,
+    param_types: &[ValueType],
+) {
+    let mut slot = 0usize;
+    if kind != CallKind::Static && slot < arg_regs.len() {
+        insn.operands
+            .push(Operand::Reg(reg(arg_regs[slot], ValueType::VOID)));
+        slot += 1;
+    }
+    for ty in param_types {
+        if slot >= arg_regs.len() {
+            break;
+        }
+        let width = if ty.is_wide() { 2 } else { 1 };
+        insn.operands
+            .push(Operand::Reg(reg(arg_regs[slot], ty.clone())));
+        slot += width;
+    }
 }
 
 fn map_cond(idx: u8) -> Cond {

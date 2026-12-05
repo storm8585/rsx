@@ -1,6 +1,5 @@
 use crate::binary::{read_sleb128, read_u16, read_u32, read_uleb128};
 use crate::bytecode::code_item::CodeItem;
-use crate::descriptor::descriptor_to_java;
 use crate::dex::DexFile;
 use rsx_core::Result;
 use rsx_core::ir::{CatchHandler, TryRange};
@@ -41,7 +40,7 @@ pub fn decode_tries(dex: &DexFile<'_>, data: &[u8], code: &CodeItem) -> Result<V
             let (type_idx, next) = read_uleb128(data, cur)?;
             let (addr, next) = read_uleb128(data, next)?;
             cur = next;
-            let ty = descriptor_to_java(&dex.get_type_name(type_idx)?);
+            let ty = dex.get_java_type(type_idx)?;
             handlers.push(CatchHandler {
                 catch_type: Some(ty),
                 handler_offset: addr,

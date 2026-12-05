@@ -68,6 +68,11 @@ pub fn read_sleb128(data: &[u8], mut off: usize) -> Result<(i32, usize)> {
 }
 
 pub fn decode_mutf8(bytes: &[u8], expected_utf16_len: usize) -> String {
+    if bytes.is_ascii() {
+        return std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .unwrap_or_default();
+    }
     let mut utf16 = Vec::with_capacity(expected_utf16_len);
     let mut i = 0;
     while i < bytes.len() {

@@ -1,7 +1,7 @@
 use crate::error::Result;
 use crate::ir::{BasicBlock, Instruction, MethodDef, Op, OpPayload, Operand, Reg, ValueType};
 use crate::pass::{Pass, PassScope};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub struct TypeInferPass;
 
@@ -21,18 +21,60 @@ impl Pass for TypeInferPass {
             return Ok(());
         }
 
+        let mut int_consts: HashSet<SsaKey> = HashSet::new();
+        let mut long_consts: HashSet<SsaKey> = HashSet::new();
+        let mut zero_consts: HashSet<SsaKey> = HashSet::new();
+        for blk in &method.blocks {
+            for insn in &blk.insns {
+                if insn.op == Op::Const
+                    && let Some(dst) = &insn.dst
+                    && let Some(k) = key(dst)
+                    && let Some(Operand::Int(v)) = insn.operands.first()
+                {
+                    if *v == 0 {
+                        zero_consts.insert(k);
+                    }
+                    if dst.ty == ValueType::INT {
+                        int_consts.insert(k);
+                    } else if dst.ty == ValueType::LONG {
+                        long_consts.insert(k);
+                    }
+                }
+            }
+        }
+
         let mut types: HashMap<SsaKey, ValueType> = HashMap::new();
         for (reg_idx, param_idx) in method.param_reg_map() {
             if let Some(p_idx) = param_idx
                 && let Some(ty) = method.param_types.get(p_idx)
             {
-                record_type(&mut types, (reg_idx, 0), ty.clone());
+                record_type(
+                    &mut types,
+                    (reg_idx, 0),
+                    ty.clone(),
+                    &zero_consts,
+                    &int_consts,
+                    &long_consts,
+                );
             }
         }
-        seed_types(&method.blocks, &method.return_type, &mut types);
+        seed_types(
+            &method.blocks,
+            &method.return_type,
+            &mut types,
+            &zero_consts,
+            &int_consts,
+            &long_consts,
+        );
 
         for _ in 0..8 {
-            if !propagate_step(&method.blocks, &mut types) {
+            if !propagate_step(
+                &method.blocks,
+                &mut types,
+                &zero_consts,
+                &int_consts,
+                &long_consts,
+            ) {
                 break;
             }
         }
@@ -50,12 +92,39 @@ fn is_concrete(ty: &ValueType) -> bool {
     !ty.is_unresolved() && *ty != ValueType::VOID
 }
 
-fn record_type(types: &mut HashMap<SsaKey, ValueType>, k: SsaKey, ty: ValueType) -> bool {
+fn is_ref_or_bool(ty: &ValueType) -> bool {
+    ty.is_object() || matches!(ty, ValueType::Array(_)) || *ty == ValueType::BOOL
+}
+
+fn record_type(
+    types: &mut HashMap<SsaKey, ValueType>,
+    k: SsaKey,
+    ty: ValueType,
+    zero_consts: &HashSet<SsaKey>,
+    int_consts: &HashSet<SsaKey>,
+    long_consts: &HashSet<SsaKey>,
+) -> bool {
     if !is_concrete(&ty) {
         return false;
     }
     match types.get(&k) {
         Some(existing) if existing == &ty => false,
+        Some(existing)
+            if *existing == ValueType::INT
+                && ((zero_consts.contains(&k) && is_ref_or_bool(&ty))
+                    || (int_consts.contains(&k) && ty == ValueType::FLOAT)) =>
+        {
+            types.insert(k, ty);
+            true
+        }
+        Some(existing)
+            if *existing == ValueType::LONG
+                && long_consts.contains(&k)
+                && ty == ValueType::DOUBLE =>
+        {
+            types.insert(k, ty);
+            true
+        }
         Some(existing) if is_concrete(existing) => false,
         _ => {
             types.insert(k, ty);
@@ -64,7 +133,14 @@ fn record_type(types: &mut HashMap<SsaKey, ValueType>, k: SsaKey, ty: ValueType)
     }
 }
 
-fn seed_types(blocks: &[BasicBlock], ret_type: &ValueType, types: &mut HashMap<SsaKey, ValueType>) {
+fn seed_types(
+    blocks: &[BasicBlock],
+    ret_type: &ValueType,
+    types: &mut HashMap<SsaKey, ValueType>,
+    zero_consts: &HashSet<SsaKey>,
+    int_consts: &HashSet<SsaKey>,
+    long_consts: &HashSet<SsaKey>,
+) {
     for block in blocks {
         let mut last_call_ret: Option<ValueType> = None;
         for insn in &block.insns {
@@ -74,7 +150,7 @@ fn seed_types(blocks: &[BasicBlock], ret_type: &ValueType, types: &mut HashMap<S
                         && let Some(k) = key(dst)
                         && is_concrete(rt)
                     {
-                        record_type(types, k, rt.clone());
+                        record_type(types, k, rt.clone(), zero_consts, int_consts, long_consts);
                     }
                     last_call_ret = is_concrete(rt).then(|| rt.clone());
                 }
@@ -82,7 +158,7 @@ fn seed_types(blocks: &[BasicBlock], ret_type: &ValueType, types: &mut HashMap<S
                 if let (Some(dst), Some(rt)) = (&insn.dst, last_call_ret.take())
                     && let Some(k) = key(dst)
                 {
-                    record_type(types, k, rt);
+                    record_type(types, k, rt, zero_consts, int_consts, long_consts);
                 }
             } else {
                 last_call_ret = None;
@@ -92,14 +168,21 @@ fn seed_types(blocks: &[BasicBlock], ret_type: &ValueType, types: &mut HashMap<S
                 && let Some(k) = key(dst)
                 && is_concrete(&dst.ty)
             {
-                record_type(types, k, dst.ty.clone());
+                record_type(
+                    types,
+                    k,
+                    dst.ty.clone(),
+                    zero_consts,
+                    int_consts,
+                    long_consts,
+                );
             }
             for op in &insn.operands {
                 if let Operand::Reg(r) = op
                     && let Some(k) = key(r)
                     && is_concrete(&r.ty)
                 {
-                    record_type(types, k, r.ty.clone());
+                    record_type(types, k, r.ty.clone(), zero_consts, int_consts, long_consts);
                 }
             }
             if insn.op == Op::Return
@@ -107,13 +190,26 @@ fn seed_types(blocks: &[BasicBlock], ret_type: &ValueType, types: &mut HashMap<S
                 && let Some(Operand::Reg(r)) = insn.operands.first()
                 && let Some(k) = key(r)
             {
-                record_type(types, k, ret_type.clone());
+                record_type(
+                    types,
+                    k,
+                    ret_type.clone(),
+                    zero_consts,
+                    int_consts,
+                    long_consts,
+                );
             }
         }
     }
 }
 
-fn propagate_step(blocks: &[BasicBlock], types: &mut HashMap<SsaKey, ValueType>) -> bool {
+fn propagate_step(
+    blocks: &[BasicBlock],
+    types: &mut HashMap<SsaKey, ValueType>,
+    zero_consts: &HashSet<SsaKey>,
+    int_consts: &HashSet<SsaKey>,
+    long_consts: &HashSet<SsaKey>,
+) -> bool {
     let mut changed = false;
 
     for block in blocks {
@@ -124,9 +220,11 @@ fn propagate_step(blocks: &[BasicBlock], types: &mut HashMap<SsaKey, ValueType>)
                         && let (Some(dk), Some(sk)) = (key(dst), key(src))
                     {
                         if let Some(st) = types.get(&sk).cloned() {
-                            changed |= record_type(types, dk, st);
+                            changed |=
+                                record_type(types, dk, st, zero_consts, int_consts, long_consts);
                         } else if let Some(dt) = types.get(&dk).cloned() {
-                            changed |= record_type(types, sk, dt);
+                            changed |=
+                                record_type(types, sk, dt, zero_consts, int_consts, long_consts);
                         }
                     }
                 }
@@ -135,14 +233,28 @@ fn propagate_step(blocks: &[BasicBlock], types: &mut HashMap<SsaKey, ValueType>)
                         && let Some(dk) = key(dst)
                     {
                         if let Some(merged) = unify_phi_operands(&insn.operands, types) {
-                            changed |= record_type(types, dk, merged);
+                            changed |= record_type(
+                                types,
+                                dk,
+                                merged,
+                                zero_consts,
+                                int_consts,
+                                long_consts,
+                            );
                         }
                         if let Some(dt) = types.get(&dk).cloned() {
                             for op in &insn.operands {
                                 if let Operand::Reg(r) = op
                                     && let Some(rk) = key(r)
                                 {
-                                    changed |= record_type(types, rk, dt.clone());
+                                    changed |= record_type(
+                                        types,
+                                        rk,
+                                        dt.clone(),
+                                        zero_consts,
+                                        int_consts,
+                                        long_consts,
+                                    );
                                 }
                             }
                         }
@@ -157,7 +269,14 @@ fn propagate_step(blocks: &[BasicBlock], types: &mut HashMap<SsaKey, ValueType>)
                                 if let Operand::Reg(r) = op
                                     && let Some(rk) = key(r)
                                 {
-                                    changed |= record_type(types, rk, dt.clone());
+                                    changed |= record_type(
+                                        types,
+                                        rk,
+                                        dt.clone(),
+                                        zero_consts,
+                                        int_consts,
+                                        long_consts,
+                                    );
                                 }
                             }
                         } else {
@@ -166,7 +285,14 @@ fn propagate_step(blocks: &[BasicBlock], types: &mut HashMap<SsaKey, ValueType>)
                                     && let Some(rk) = key(r)
                                     && let Some(rt) = types.get(&rk).cloned()
                                 {
-                                    changed |= record_type(types, dk, rt);
+                                    changed |= record_type(
+                                        types,
+                                        dk,
+                                        rt,
+                                        zero_consts,
+                                        int_consts,
+                                        long_consts,
+                                    );
                                     break;
                                 }
                             }
@@ -357,6 +483,7 @@ mod tests {
             target: "Foo.bar(): java.lang.String".into(),
             kind: crate::ir::CallKind::Static,
             ret_type: ValueType::object("java.lang.String"),
+            param_types: Vec::new(),
         };
         let mut res = Instruction::new(Op::CallResult, 3);
         res.dst = Some(void_reg(0));

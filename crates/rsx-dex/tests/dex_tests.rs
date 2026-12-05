@@ -184,3 +184,63 @@ fn decode_2addr_lit8_and_reject_oob_branch() {
     let err = decode_method_insns(&dex, &buf, code_off as u32).unwrap_err();
     assert!(matches!(err, RsxError::InvalidDex { .. }));
 }
+
+#[test]
+fn mutf8_non_ascii_and_surrogate_pair() {
+    let mut buf = vec![0u8; 256];
+    buf[0..8].copy_from_slice(b"dex\n035\0");
+    write_u32(&mut buf, 32, 256);
+    write_u32(&mut buf, 36, 112);
+    write_u32(&mut buf, 40, 0x1234_5678);
+
+    // 2 strings: [0] = "a\0é", [1] = "🦀" (surrogate pair in MUTF-8: ED A0 BE ED B6 80)
+    write_u32(&mut buf, 56, 2);
+    write_u32(&mut buf, 60, 112);
+
+    let s0_off = 128usize;
+    let s1_off = 144usize;
+    write_u32(&mut buf, 112, s0_off as u32);
+    write_u32(&mut buf, 116, s1_off as u32);
+
+    // "a\0é" -> utf16 len 3: 'a' (0x61), '\0' (0xc0, 0x80), 'é' (0xc3, 0xa9), NUL
+    buf[s0_off..s0_off + 7].copy_from_slice(&[3, b'a', 0xc0, 0x80, 0xc3, 0xa9, 0]);
+    // "🦀" (U+1F980 -> D83E DD80) -> MUTF-8: ED A0 BE ED B6 80, NUL
+    buf[s1_off..s1_off + 8].copy_from_slice(&[2, 0xed, 0xa0, 0xbe, 0xed, 0xb6, 0x80, 0]);
+
+    let dex = DexFile::parse(&buf).unwrap();
+    assert_eq!(dex.get_string(0).unwrap(), "a\0é");
+    assert_eq!(dex.get_string(0).unwrap(), "a\0é"); // cached hit
+    assert_eq!(dex.get_string(1).unwrap(), "🦀");
+}
+
+#[test]
+fn reject_oob_indices_and_corrupt_header_sizes() {
+    let mut buf = vec![0u8; 160];
+    buf[0..8].copy_from_slice(b"dex\n035\0");
+    write_u32(&mut buf, 32, 160);
+    write_u32(&mut buf, 36, 112);
+    write_u32(&mut buf, 40, 0x1234_5678);
+    // Deliberately absurd string_ids_size -> must be rejected cleanly without OOM
+    write_u32(&mut buf, 56, u32::MAX);
+    write_u32(&mut buf, 60, 120);
+    assert!(matches!(
+        DexFile::parse(&buf),
+        Err(RsxError::InvalidDex { .. })
+    ));
+
+    // Valid empty tables -> OOB index lookups must fail cleanly
+    write_u32(&mut buf, 56, 0);
+    write_u32(&mut buf, 60, 0);
+    let dex = DexFile::parse(&buf).unwrap();
+    assert!(matches!(
+        dex.get_string(0),
+        Err(RsxError::InvalidDex { .. })
+    ));
+    assert!(matches!(
+        dex.get_type_name(0),
+        Err(RsxError::InvalidDex { .. })
+    ));
+    assert!(matches!(dex.field(0), Err(RsxError::InvalidDex { .. })));
+    assert!(matches!(dex.method(0), Err(RsxError::InvalidDex { .. })));
+    assert!(matches!(dex.class_def(0), Err(RsxError::InvalidDex { .. })));
+}

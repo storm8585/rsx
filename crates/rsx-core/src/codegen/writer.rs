@@ -83,6 +83,13 @@ impl Default for SourceWriter {
     }
 }
 
+impl std::fmt::Write for SourceWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.write(s);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

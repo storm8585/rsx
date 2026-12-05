@@ -18,6 +18,12 @@ pub enum Region {
         cond: Option<(Cond, Operand, Operand)>,
         body: Box<Region>,
     },
+    DoWhile {
+        cond: (Cond, Operand, Operand),
+        body: Box<Region>,
+    },
+    Break,
+    Continue,
     Switch {
         cond_block: BlockId,
         value: Operand,

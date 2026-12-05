@@ -8,6 +8,7 @@ name = "rsx"
 path = "src/main.rs"
 
 [dependencies]
+rayon.workspace = true
 rsx-core = { path = "../rsx-core" }
 rsx-dex = { path = "../rsx-dex" }
 rsx-elf = { path = "../rsx-elf" }

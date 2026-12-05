@@ -1,7 +1,7 @@
 use crate::error::Result;
 use crate::ir::{BasicBlock, BlockId, Instruction, MethodDef, Op, Operand, Reg, ValueType};
 use crate::pass::{Pass, PassScope};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub struct SsaPass;
 
@@ -50,18 +50,32 @@ fn collect_defs(blocks: &[BasicBlock]) -> BTreeMap<u16, BTreeSet<usize>> {
 }
 
 fn insert_phis(blocks: &mut [BasicBlock], defs: &BTreeMap<u16, BTreeSet<usize>>) {
-    let mut pending_phis: Vec<Vec<Instruction>> = vec![Vec::new(); blocks.len()];
+    let n = blocks.len();
+    let mut pending_phis: Vec<Vec<Instruction>> = vec![Vec::new(); n];
+    let mut in_worklist = vec![0u32; n];
+    let mut has_phi = vec![0u32; n];
+    let mut worklist: Vec<usize> = Vec::new();
+    let mut stamp = 0u32;
 
     for (&reg_idx, def_blocks) in defs {
-        let mut worklist: Vec<usize> = def_blocks.iter().copied().collect();
-        let mut in_worklist: HashSet<usize> = def_blocks.iter().copied().collect();
-        let mut has_phi: HashSet<usize> = HashSet::new();
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            in_worklist.fill(0);
+            has_phi.fill(0);
+            stamp = 1;
+        }
+
+        worklist.clear();
+        for &b in def_blocks {
+            in_worklist[b] = stamp;
+            worklist.push(b);
+        }
 
         while let Some(b) = worklist.pop() {
-            let frontier = blocks[b].dom.frontier.clone();
-            for df_id in frontier {
+            for &df_id in &blocks[b].dom.frontier {
                 let df = df_id.0 as usize;
-                if has_phi.insert(df) {
+                if has_phi[df] != stamp {
+                    has_phi[df] = stamp;
                     let pred_count = blocks[df].preds.len();
                     let mut phi = Instruction::new(Op::Phi, blocks[df].start_offset);
                     phi.dst = Some(Reg {
@@ -78,7 +92,8 @@ fn insert_phis(blocks: &mut [BasicBlock], defs: &BTreeMap<u16, BTreeSet<usize>>)
                     }
                     pending_phis[df].push(phi);
 
-                    if in_worklist.insert(df) {
+                    if in_worklist[df] != stamp {
+                        in_worklist[df] = stamp;
                         worklist.push(df);
                     }
                 }

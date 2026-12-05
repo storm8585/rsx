@@ -1,10 +1,12 @@
 use crate::ir::class::{ClassDef, ClassId};
-use crate::ir::native::{JniBinding, NativeLib, jni_symbol_base};
+use crate::ir::native::{JniBinding, NativeLib, NativeSymbol, jni_symbol_base};
+use std::collections::HashMap;
 
 #[derive(Debug, Default)]
 pub struct Program {
     pub classes: Vec<ClassDef>,
     pub native_libs: Vec<NativeLib>,
+    pub resources: HashMap<u32, String>,
 }
 
 impl Program {
@@ -29,6 +31,23 @@ impl Program {
     }
 
     pub fn resolve_jni_bindings(&self) -> Vec<JniBinding> {
+        if self.native_libs.is_empty() {
+            return Vec::new();
+        }
+        let mut export_index: HashMap<&str, Vec<(&str, &NativeSymbol)>> = HashMap::new();
+        for lib in &self.native_libs {
+            for sym in lib.jni_exports() {
+                let base_key = sym.name.split("__").next().unwrap_or(sym.name.as_str());
+                export_index
+                    .entry(base_key)
+                    .or_default()
+                    .push((lib.name.as_str(), sym));
+            }
+        }
+        if export_index.is_empty() {
+            return Vec::new();
+        }
+
         let mut bindings = Vec::new();
         for cls in &self.classes {
             for method in &cls.methods {
@@ -36,19 +55,16 @@ impl Program {
                     continue;
                 }
                 let base = jni_symbol_base(&cls.full_name, &method.name);
-                let overloaded = format!("{base}__");
-                for lib in &self.native_libs {
-                    for sym in lib.jni_exports() {
-                        if sym.name == base || sym.name.starts_with(&overloaded) {
-                            bindings.push(JniBinding {
-                                class_name: cls.full_name.clone(),
-                                method_name: method.name.clone(),
-                                signature: method.signature.clone(),
-                                lib_name: lib.name.clone(),
-                                symbol_name: sym.name.clone(),
-                                address: sym.address,
-                            });
-                        }
+                if let Some(matches) = export_index.get(base.as_str()) {
+                    for &(lib_name, sym) in matches {
+                        bindings.push(JniBinding {
+                            class_name: cls.full_name.clone(),
+                            method_name: method.name.clone(),
+                            signature: method.signature.clone(),
+                            lib_name: lib_name.to_string(),
+                            symbol_name: sym.name.clone(),
+                            address: sym.address,
+                        });
                     }
                 }
             }

@@ -1,3 +1,4 @@
+pub mod annotations;
 mod binary;
 pub mod bytecode;
 pub mod class_data;

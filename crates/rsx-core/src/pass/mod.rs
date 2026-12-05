@@ -1,6 +1,7 @@
 pub mod block_splitter;
 pub mod dom_tree;
 pub mod expr_fold;
+pub mod extract_field_init;
 pub mod nest_classes;
 pub mod region;
 pub mod registry;
@@ -62,13 +63,22 @@ impl Pipeline {
                     pass.run_program(program)?;
                 }
                 PassScope::Class | PassScope::Method => {
-                    program.classes.par_iter_mut().for_each(|class| {
-                        self.run_class_tree(pass.as_ref(), class);
-                    });
+                    self.run_classes(&mut program.classes);
                 }
             }
         }
         Ok(())
+    }
+
+    pub fn run_classes(&self, classes: &mut [ClassDef]) {
+        for pass in &self.passes {
+            if pass.scope() == PassScope::Program {
+                continue;
+            }
+            classes.par_iter_mut().for_each(|class| {
+                self.run_class_tree(pass.as_ref(), class);
+            });
+        }
     }
 
     fn run_class_tree(&self, pass: &dyn Pass, class: &mut ClassDef) {

@@ -121,27 +121,33 @@ fn intersect(mut b1: usize, mut b2: usize, idoms: &[Option<usize>], rpo_pos: &[u
 
 fn compute_frontiers(blocks: &mut [BasicBlock], idoms: &[Option<usize>], rpo_pos: &[usize]) {
     let n = blocks.len();
+    let mut frontier_stamp = vec![usize::MAX; n];
     for b in 0..n {
-        if rpo_pos[b] == usize::MAX {
+        if rpo_pos[b] == usize::MAX || blocks[b].preds.len() < 2 {
             continue;
         }
-        let reachable_preds: Vec<usize> = blocks[b]
+        let reachable_count = blocks[b]
             .preds
             .iter()
-            .map(|p| p.0 as usize)
-            .filter(|&p| rpo_pos[p] != usize::MAX)
-            .collect();
+            .filter(|p| rpo_pos[p.0 as usize] != usize::MAX)
+            .count();
 
-        if reachable_preds.len() < 2 {
+        if reachable_count < 2 {
             continue;
         }
 
         let b_idom = idoms[b];
         let b_id = BlockId(b as u32);
-        for p in reachable_preds {
+        let pred_count = blocks[b].preds.len();
+        for pi in 0..pred_count {
+            let p = blocks[b].preds[pi].0 as usize;
+            if rpo_pos[p] == usize::MAX {
+                continue;
+            }
             let mut runner = p;
             while Some(runner) != b_idom {
-                if !blocks[runner].dom.frontier.contains(&b_id) {
+                if frontier_stamp[runner] != b {
+                    frontier_stamp[runner] = b;
                     blocks[runner].dom.frontier.push(b_id);
                 }
                 match idoms[runner] {

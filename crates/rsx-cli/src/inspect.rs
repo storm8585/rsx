@@ -1,17 +1,28 @@
 use rsx_apk::load_apk;
-use rsx_core::codegen::{emit_class, save_program};
+use rsx_core::codegen::{
+    OutputLang, emit_class_with_resources, save_classes_chunk_with_resources, save_program,
+};
 use rsx_core::ir::{ClassDef, Program};
-use rsx_core::pass::registry::default_pipeline;
+use rsx_core::pass::Pass;
+use rsx_core::pass::nest_classes::NestClassesPass;
+use rsx_core::pass::registry::{default_pipeline, method_pipeline};
 use rsx_dex::DexFile;
 use rsx_elf::parse_elf;
 use std::fs;
 use std::path::Path;
 
-pub fn inspect_apk(path: &Path, combined: &mut Program, list_classes: bool) -> anyhow::Result<()> {
+pub fn inspect_apk(
+    path: &Path,
+    combined: &mut Program,
+    list_classes: bool,
+    run_pipeline: bool,
+) -> anyhow::Result<()> {
     let before_cls = combined.classes.len();
     let before_libs = combined.native_libs.len();
     let report = load_apk(path, combined)?;
-    default_pipeline().run(combined)?;
+    if run_pipeline {
+        default_pipeline().run(combined)?;
+    }
     let new_classes = &combined.classes[before_cls..];
 
     let method_count: usize = new_classes.iter().map(|c| c.methods.len()).sum();
@@ -145,10 +156,49 @@ pub fn save_to_disk(program: &Program, out_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn dump_matching_classes(program: &Program, filter: &str) {
+pub fn save_to_disk_streaming(
+    program: &mut Program,
+    out_dir: &Path,
+    lang: OutputLang,
+) -> anyhow::Result<()> {
+    NestClassesPass.run_program(program)?;
+    let pipeline = method_pipeline();
+    let mut written = 0usize;
+
+    let resources = std::mem::take(&mut program.resources);
+    for chunk in program.classes.chunks_mut(512) {
+        pipeline.run_classes(chunk);
+        written += save_classes_chunk_with_resources(chunk, out_dir, lang, &resources)?;
+        for cls in chunk {
+            prune_class_ir(cls);
+        }
+    }
+
+    println!(
+        "saved {written} source files to {}",
+        out_dir.join("sources").display()
+    );
+    Ok(())
+}
+
+fn prune_class_ir(cls: &mut ClassDef) {
+    for m in &mut cls.methods {
+        m.blocks = Vec::new();
+        m.tries = Vec::new();
+        m.region = None;
+    }
+    for inner in &mut cls.nested {
+        prune_class_ir(inner);
+    }
+}
+
+pub fn dump_matching_classes(program: &Program, filter: &str, lang: OutputLang) {
     for cls in &program.classes {
         if cls.full_name.contains(filter) {
-            println!("{}", emit_class(cls));
+            println!(
+                "{}",
+                emit_class_with_resources(cls, lang, &program.resources)
+            );
         }
     }
 }

@@ -1,10 +1,28 @@
 mod inspect;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use inspect::{inspect_apk, inspect_dex, inspect_so, print_jni_bindings};
+use rsx_core::codegen::OutputLang;
 use rsx_core::ir::Program;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum LangArg {
+    Auto,
+    Java,
+    Kotlin,
+}
+
+impl From<LangArg> for OutputLang {
+    fn from(val: LangArg) -> Self {
+        match val {
+            LangArg::Auto => Self::Auto,
+            LangArg::Java => Self::Java,
+            LangArg::Kotlin => Self::Kotlin,
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -25,12 +43,27 @@ struct Cli {
     #[arg(long)]
     dump: Option<String>,
 
+    #[arg(short, long)]
+    jobs: Option<usize>,
+
+    #[arg(long, value_enum, default_value_t = LangArg::Auto)]
+    lang: LangArg,
+
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    let threads = cli.jobs.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1).clamp(1, 4))
+            .unwrap_or(2)
+    });
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build_global();
 
     let filter = match cli.verbose {
         0 => "rsx=info",
@@ -42,6 +75,8 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let mut combined = Program::new();
+
+    let stream_output = cli.output.is_some() && cli.dump.is_none();
 
     for path in &cli.input {
         if !path.exists() {
@@ -55,19 +90,24 @@ fn main() -> anyhow::Result<()> {
             .to_ascii_lowercase();
 
         match ext.as_str() {
-            "apk" => inspect_apk(path, &mut combined, cli.classes)?,
+            "apk" => inspect_apk(path, &mut combined, cli.classes, !stream_output)?,
             "so" => inspect_so(path, &mut combined)?,
             "dex" => inspect_dex(path, &mut combined, cli.classes)?,
             _ => println!("unsupported input format: {}", path.display()),
         }
     }
 
+    let lang: OutputLang = cli.lang.into();
     if let Some(out_dir) = &cli.output {
-        inspect::save_to_disk(&combined, out_dir)?;
+        if stream_output {
+            inspect::save_to_disk_streaming(&mut combined, out_dir, lang)?;
+        } else {
+            inspect::save_to_disk(&combined, out_dir)?;
+        }
     }
 
     if let Some(filter) = &cli.dump {
-        inspect::dump_matching_classes(&combined, filter);
+        inspect::dump_matching_classes(&combined, filter, lang);
     }
 
     print_jni_bindings(&combined);
