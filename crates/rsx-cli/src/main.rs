@@ -1,7 +1,8 @@
+mod inspect;
+
 use clap::Parser;
-use rsx_dex::DexFile;
-use rsx_elf::parse_elf;
-use std::fs;
+use inspect::{inspect_apk, inspect_dex, inspect_so, print_jni_bindings};
+use rsx_core::ir::Program;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
@@ -14,6 +15,15 @@ use tracing_subscriber::EnvFilter;
 struct Cli {
     #[arg(required = true)]
     input: Vec<PathBuf>,
+
+    #[arg(short, long)]
+    classes: bool,
+
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+
+    #[arg(long)]
+    dump: Option<String>,
 
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
@@ -31,6 +41,8 @@ fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::new(filter))
         .init();
 
+    let mut combined = Program::new();
+
     for path in &cli.input {
         if !path.exists() {
             anyhow::bail!("file not found: {}", path.display());
@@ -43,48 +55,21 @@ fn main() -> anyhow::Result<()> {
             .to_ascii_lowercase();
 
         match ext.as_str() {
-            "so" => {
-                let data = fs::read(path)?;
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("unknown.so");
-                let lib = parse_elf(name, &data)?;
-                println!(
-                    "{}: {} ({}) entry={:#x} sections={} symbols={} jni_exports={}",
-                    lib.name,
-                    lib.arch,
-                    if lib.is_64bit { "64-bit" } else { "32-bit" },
-                    lib.entry_point,
-                    lib.sections.len(),
-                    lib.symbols.len(),
-                    lib.jni_exports().count(),
-                );
-                for sym in lib.jni_exports() {
-                    println!(
-                        "  jni: {} @ {:#x} (size={})",
-                        sym.name, sym.address, sym.size
-                    );
-                }
-            }
-            "dex" => {
-                let data = fs::read(path)?;
-                let dex = DexFile::parse(&data)?;
-                println!(
-                    "{}: DEX v{} strings={} types={} methods={} classes={}",
-                    path.display(),
-                    dex.version_str(),
-                    dex.header.string_ids_size,
-                    dex.header.type_ids_size,
-                    dex.header.method_ids_size,
-                    dex.header.class_defs_size,
-                );
-            }
-            _ => {
-                println!("unsupported input format: {}", path.display());
-            }
+            "apk" => inspect_apk(path, &mut combined, cli.classes)?,
+            "so" => inspect_so(path, &mut combined)?,
+            "dex" => inspect_dex(path, &mut combined, cli.classes)?,
+            _ => println!("unsupported input format: {}", path.display()),
         }
     }
 
+    if let Some(out_dir) = &cli.output {
+        inspect::save_to_disk(&combined, out_dir)?;
+    }
+
+    if let Some(filter) = &cli.dump {
+        inspect::dump_matching_classes(&combined, filter);
+    }
+
+    print_jni_bindings(&combined);
     Ok(())
 }

@@ -5,3 +5,6 @@ edition.workspace = true
 
 [dependencies]
 rsx-core = { path = "../rsx-core" }
+rsx-dex = { path = "../rsx-dex" }
+rsx-elf = { path = "../rsx-elf" }
+zip.workspace = true

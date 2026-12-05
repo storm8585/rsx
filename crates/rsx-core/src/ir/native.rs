@@ -65,3 +65,39 @@ impl NativeLib {
         self.symbols.iter().filter(|s| s.is_jni_entry())
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JniBinding {
+    pub class_name: String,
+    pub method_name: String,
+    pub signature: String,
+    pub lib_name: String,
+    pub symbol_name: String,
+    pub address: u64,
+}
+
+pub fn jni_mangle_part(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '_' => out.push_str("_1"),
+            ';' => out.push_str("_2"),
+            '[' => out.push_str("_3"),
+            '/' | '.' => out.push('_'),
+            c if c.is_ascii_alphanumeric() => out.push(c),
+            c => {
+                use std::fmt::Write;
+                let _ = write!(out, "_0{:04x}", c as u32);
+            }
+        }
+    }
+    out
+}
+
+pub fn jni_symbol_base(class_name: &str, method_name: &str) -> String {
+    format!(
+        "Java_{}_{}",
+        jni_mangle_part(class_name),
+        jni_mangle_part(method_name)
+    )
+}

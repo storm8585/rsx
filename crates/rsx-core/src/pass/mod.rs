@@ -1,9 +1,17 @@
+pub mod block_splitter;
+pub mod dom_tree;
+pub mod expr_fold;
+pub mod nest_classes;
+pub mod region;
 pub mod registry;
+pub mod ssa;
+pub mod type_infer;
 
 use crate::error::Result;
 use crate::ir::class::ClassDef;
 use crate::ir::method::{AnalysisState, MethodDef};
 use crate::ir::root::Program;
+use rayon::prelude::*;
 use tracing::{info, instrument, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,9 +62,9 @@ impl Pipeline {
                     pass.run_program(program)?;
                 }
                 PassScope::Class | PassScope::Method => {
-                    for class in &mut program.classes {
+                    program.classes.par_iter_mut().for_each(|class| {
                         self.run_class_tree(pass.as_ref(), class);
-                    }
+                    });
                 }
             }
         }

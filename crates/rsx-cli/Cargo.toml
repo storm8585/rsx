@@ -11,6 +11,7 @@ path = "src/main.rs"
 rsx-core = { path = "../rsx-core" }
 rsx-dex = { path = "../rsx-dex" }
 rsx-elf = { path = "../rsx-elf" }
+rsx-apk = { path = "../rsx-apk" }
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

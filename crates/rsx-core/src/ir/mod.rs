@@ -5,6 +5,7 @@ pub mod field;
 pub mod insn;
 pub mod method;
 pub mod native;
+pub mod region;
 pub mod root;
 pub mod types;
 
@@ -13,7 +14,8 @@ pub use block::{BasicBlock, BlockId};
 pub use class::{ClassDef, ClassId, ClassKind};
 pub use field::{ConstValue, FieldDef, FieldId};
 pub use insn::{BinaryOp, CallKind, Cond, Instruction, Op, OpPayload, Operand, Reg};
-pub use method::{AnalysisState, MethodDef, MethodId};
-pub use native::{NativeArch, NativeLib, NativeSection, NativeSymbol};
+pub use method::{AnalysisState, CatchHandler, MethodDef, MethodId, TryRange};
+pub use native::{JniBinding, NativeArch, NativeLib, NativeSection, NativeSymbol};
+pub use region::Region;
 pub use root::Program;
 pub use types::{InferredType, Primitive, ValueType};

@@ -110,6 +110,7 @@ pub enum OpPayload {
     Call {
         target: String,
         kind: CallKind,
+        ret_type: ValueType,
     },
     Field {
         target: String,
